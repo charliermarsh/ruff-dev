@@ -565,6 +565,7 @@ pub(crate) struct ApplyTypeMappingVisitor<'env, 'db> {
     /// Whether materialization also transforms type-variable bounds and defaults.
     materialize_typevar_bounds_and_defaults: bool,
     default: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
+    compositions: generics::CompositionCache<'db>,
     /// A method's context, receiver, and return type often repeat the same `Self`.
     specialized_self: Cell<Option<SpecializedSelf<'db>>>,
     /// Transforms argument hints in contravariant positions, such as callback inputs.
@@ -591,6 +592,7 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             recursion_context: None,
             materialize_typevar_bounds_and_defaults: true,
             default: OnceCell::default(),
+            compositions: generics::CompositionCache::default(),
             specialized_self: Cell::default(),
             flipped_argument_transformer: OnceCell::default(),
             top_materialization: OnceCell::default(),

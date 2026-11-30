@@ -1231,6 +1231,21 @@ pub(super) fn walk_specialization_types<'db, V: TypeVisitor<'db> + ?Sized>(
     }
 }
 
+/// A shared type argument can occur at many levels of a generic type. For example,
+/// substituting into `Pair[T, T]` recursively with another pair as `T` can otherwise
+/// visit the same specialization once for every path to it.
+#[derive(Default)]
+pub(super) struct CompositionCache<'db> {
+    visits: Cell<u8>,
+    results: RefCell<FxHashMap<Composition<'db>, Specialization<'db>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Composition<'db> {
+    Apply(Specialization<'db>, Specialization<'db>),
+    Replace(Specialization<'db>, BoundTypeVarInstance<'db>, Type<'db>),
+}
+
 impl<'db> Specialization<'db> {
     /// Merge cycle iterations that differ only by gradual `Unknown` type arguments.
     ///
@@ -1467,6 +1482,49 @@ impl<'db> Specialization<'db> {
             return self.materialize_impl(db, *materialization_kind, visitor);
         }
 
+        let map = || self.map_arguments(db, type_mapping, tcx, visitor);
+        // Only context-free substitutions have a result determined by the two inputs.
+        // Recursive callables and aliases can also depend on the active recursion stack.
+        if !tcx.is_empty() || visitor.recursion_context.is_some() || visitor.default.get().is_some()
+        {
+            return map();
+        }
+        let key = match type_mapping {
+            TypeMapping::ApplySpecialization(ApplySpecialization::Specialization {
+                specialization,
+                specialize_self_domain: false,
+            }) => Composition::Apply(self, *specialization),
+            TypeMapping::ApplySpecialization(ApplySpecialization::Single(
+                variable,
+                replacement,
+                AliasPolicy::Preserve,
+            )) => Composition::Replace(self, *variable, *replacement),
+            _ => return map(),
+        };
+
+        // Avoid allocating a table for small substitutions.
+        let cache = &visitor.compositions;
+        if cache.visits.get() < 4 {
+            cache.visits.set(cache.visits.get() + 1);
+            return map();
+        }
+        if let Some(result) = cache.results.borrow().get(&key) {
+            return *result;
+        }
+        let result = map();
+        if visitor.default.get().is_none() {
+            cache.results.borrow_mut().insert(key, result);
+        }
+        result
+    }
+
+    fn map_arguments<'a>(
+        self,
+        db: &'db dyn Db,
+        type_mapping: &TypeMapping<'a, 'db>,
+        tcx: &[Type<'db>],
+        visitor: &ApplyTypeMappingVisitor<'_, 'db>,
+    ) -> Self {
         let mut new_materialization_kind = self.materialization_kind(db);
         let types = self.map_types(db, |i, typevar, ty| {
             let tcx = TypeContext::preference(tcx.get(i).copied());
@@ -5334,6 +5392,45 @@ mod tests {
                     )
                 })
         })
+    }
+
+    #[test]
+    fn repeated_compositions_distinguish_replacements() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let visitor = ApplyTypeMappingVisitor::new(&env);
+        let [a, b] = create_typevars(db, ["A", "B"]);
+        let context = GenericContext::from_typevar_instances(db, &env, [a, b]);
+        let original = context.identity_specialization(db);
+
+        for _ in 0..4 {
+            for (variable, replacement, expected) in [
+                (a, Type::object(), [Type::object(), Type::TypeVar(b)]),
+                (b, Type::object(), [Type::TypeVar(a), Type::object()]),
+                (
+                    b,
+                    Type::int_literal(1),
+                    [Type::TypeVar(a), Type::int_literal(1)],
+                ),
+            ] {
+                let mapping = TypeMapping::ApplySpecialization(ApplySpecialization::Single(
+                    variable,
+                    replacement,
+                    AliasPolicy::Preserve,
+                ));
+                let mapped = original.apply_type_mapping_impl(db, &mapping, &[], &visitor);
+                assert_eq!(mapped.types(db), expected);
+            }
+
+            for ty in [Type::int_literal(1), Type::object()] {
+                let other = context.repeat_specialization(db, ty);
+                assert_eq!(
+                    original.apply_specialization_impl(db, other, false, &visitor),
+                    other
+                );
+            }
+        }
     }
 
     #[test]
