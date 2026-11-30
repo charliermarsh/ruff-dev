@@ -1,5 +1,7 @@
+use std::collections::VecDeque;
 use std::fmt::Formatter;
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -39,7 +41,66 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
 
     let parsed = parsed_module_impl(db, source_file, python_version);
 
-    ParsedModule::new(source_file, python_version, parsed)
+    let module = ParsedModule::new(source_file, python_version, parsed);
+    if db.files().is_frozen() && source_file.path(db).is_vendored_path() {
+        db.files().vendored_modules().record(&module);
+    }
+    module
+}
+
+/// Some bundled stubs are needed only while checking their first importer.
+/// After that initial burst of reads, watch for reuse across a few more file checks.
+/// Give each tree one chance to be evicted. A reparse stays cached.
+#[derive(Default)]
+pub(crate) struct VendoredModules(Mutex<RecentImports>);
+
+#[derive(Default)]
+struct RecentImports {
+    current: Vec<ParsedModule>,
+    observing: VecDeque<Vec<ParsedModule>>,
+}
+
+impl VendoredModules {
+    const WINDOW: usize = 4;
+
+    fn record(&self, module: &ParsedModule) {
+        self.0.lock().unwrap().current.push(module.clone());
+    }
+
+    fn finish_file(&self) {
+        let candidates = {
+            let mut imports = self.0.lock().unwrap();
+            let current = std::mem::take(&mut imports.current);
+            for module in &current {
+                if let Some(tree) = module.inner.load().as_ref() {
+                    tree.visited.store(false, Ordering::Relaxed);
+                }
+            }
+            imports.observing.push_back(current);
+            if imports.observing.len() <= Self::WINDOW {
+                return;
+            }
+            imports.observing.pop_front()
+        };
+
+        // Evict outside the lock. Both checks are hints. A racing reader owns an
+        // Arc to the tree or can reconstruct it from the immutable bundled source.
+        for candidate in candidates.into_iter().flatten() {
+            if let Some(tree) = candidate.inner.load_full()
+                && !tree.visited.load(Ordering::Relaxed)
+                && Arc::strong_count(&tree) == 2
+            {
+                candidate.clear();
+            }
+        }
+    }
+}
+
+/// Reclaim idle bundled syntax trees as a one-shot project check progresses.
+pub fn finish_file_check(db: &dyn Db) {
+    if db.files().is_frozen() {
+        db.files().vendored_modules().finish_file();
+    }
 }
 
 pub(super) fn disable_eviction(db: &mut dyn Db) {
@@ -155,6 +216,9 @@ impl ParsedModule {
             }
         };
 
+        if !parsed.visited.load(Ordering::Relaxed) {
+            parsed.visited.store(true, Ordering::Relaxed);
+        }
         ParsedModuleRef {
             indexed: parsed,
             #[cfg(debug_assertions)]
@@ -280,6 +344,7 @@ impl Drop for ParsedModuleGuard {
 
 mod indexed {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use ruff_python_ast::visitor::source_order::*;
     use ruff_python_ast::*;
@@ -288,6 +353,7 @@ mod indexed {
     /// A wrapper around the AST that allows access to AST nodes by index.
     #[derive(Debug, get_size2::GetSize)]
     pub struct IndexedModule {
+        pub(super) visited: AtomicBool,
         index: IndexedNodes,
         pub parsed: Parsed<ModModule>,
     }
@@ -632,6 +698,7 @@ mod indexed {
 
             let mut inner = Arc::new(IndexedModule {
                 parsed,
+                visited: AtomicBool::new(true),
                 index: IndexedNodes::default(),
             });
 
@@ -991,10 +1058,12 @@ class C[T](Base, metaclass=Meta):
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::Db;
     use crate::PythonFile;
     use crate::files::{system_path_to_file, vendored_path_to_file};
-    use crate::parsed::parsed_module;
+    use crate::parsed::{VendoredModules, parsed_module};
     use crate::source::source_text;
     use crate::system::{
         DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemVirtualPath,
@@ -1110,6 +1179,45 @@ else:
                 .iter()
                 .any(|event| matches!(event.kind, EventKind::WillExecute { .. }))
         );
+    }
+
+    #[test]
+    fn frozen_vendored_modules_keep_recently_used_and_reparsed_trees() {
+        let mut db = TestDb::new();
+        let mut archive = VendoredFileSystemBuilder::new(CompressionMethod::Stored);
+        let window = VendoredModules::WINDOW;
+        for id in 0..2 {
+            archive
+                .add_file(VendoredPath::new(&format!("module{id}.pyi")), "x: int")
+                .unwrap();
+        }
+        db.with_vendored(archive.finish().unwrap());
+        db.files().freeze();
+        let parse = |id: usize| {
+            let path = format!("module{id}.pyi");
+            let file = vendored_path_to_file(&db, VendoredPath::new(&path)).unwrap();
+            parsed_module(&db, PythonFile::new(&db, file, PythonVersion::latest_ty()))
+        };
+
+        let cold = parse(0);
+        let hot = parse(1);
+        let initial = Arc::downgrade(&cold.load(&db).indexed);
+        let reused = Arc::downgrade(&hot.load(&db).indexed);
+        super::finish_file_check(&db);
+        hot.load(&db);
+        for _ in 0..window {
+            super::finish_file_check(&db);
+        }
+        assert!(initial.upgrade().is_none());
+        let reloaded = cold.load(&db);
+        assert!(reloaded.has_valid_syntax());
+        let restored = Arc::downgrade(&reloaded.indexed);
+        drop(reloaded);
+        for _ in 0..=window {
+            super::finish_file_check(&db);
+        }
+        assert!(reused.upgrade().is_some());
+        assert!(restored.upgrade().is_some());
     }
 
     #[test]

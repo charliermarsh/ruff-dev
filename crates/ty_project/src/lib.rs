@@ -583,6 +583,7 @@ impl Project {
                         reporter.report_checked_file(db, file, std::slice::from_ref(io_error));
                     }
                 }
+                ruff_db::parsed::finish_file_check(db);
             });
 
         tracing::debug!(

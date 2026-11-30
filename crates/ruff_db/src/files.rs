@@ -19,6 +19,7 @@ use crate::diagnostic::{Span, UnifiedFile};
 use crate::file_revision::FileRevision;
 use crate::files::file_root::FileRoots;
 use crate::files::private::FileStatus;
+use crate::parsed::VendoredModules;
 use crate::source::SourceText;
 use crate::system::{
     SystemPath, SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf, deduplicate_nested_paths,
@@ -67,6 +68,7 @@ pub struct Files {
 struct FilesInner {
     /// Whether inputs on newly created files should be frozen.
     frozen: AtomicBool,
+    vendored_modules: VendoredModules,
 
     /// Lookup table that maps [`SystemPathBuf`]s to salsa interned [`File`] instances.
     ///
@@ -96,6 +98,10 @@ impl Files {
     /// Whether inputs on newly discovered files are frozen.
     pub fn is_frozen(&self) -> bool {
         self.inner.frozen.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn vendored_modules(&self) -> &VendoredModules {
+        &self.inner.vendored_modules
     }
 
     fn input_durability(&self, default: Durability) -> Durability {
