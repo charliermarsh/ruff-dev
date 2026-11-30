@@ -18,6 +18,17 @@ use ty::{ExitStatus, run};
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+// Keep more of each worker's scratch space available to other workers. Share an
+// arena between roughly four CPUs and leave larger allocations out of thread
+// caches so that other threads using the same arena can reuse them.
+//
+// SAFETY: jemalloc reads this weak symbol as a pointer to a NUL-terminated
+// string before main. A reference to a static byte array is a thin pointer.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[expect(unsafe_code)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static MALLOC_CONF: &[u8; 35] = b"narenas_ratio:0.25,tcache_max:2048\0";
+
 fn main() -> ExitStatus {
     run().unwrap_or_else(|error| {
         use io::Write;
