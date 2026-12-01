@@ -1,5 +1,6 @@
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -39,7 +40,11 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
 
     let parsed = parsed_module_impl(db, source_file, python_version);
 
-    ParsedModule::new(source_file, python_version, parsed)
+    let module = ParsedModule::new(source_file, python_version, parsed);
+    if db.files().is_frozen() && !source_file.path(db).is_vendored_path() {
+        db.files().record_parse(source_file, &module);
+    }
+    module
 }
 
 pub(super) fn disable_eviction(db: &mut dyn Db) {
@@ -121,6 +126,10 @@ pub struct ParsedModule {
     inner: Arc<ArcSwapOption<indexed::IndexedModule>>,
 }
 
+// Lightly used imports often only need their semantic index and a few definitions.
+// Stop updating the counter once the tree qualifies for retention.
+const COLD_LOAD_LIMIT: u32 = 8;
+
 impl ParsedModule {
     fn new(file: File, python_version: PythonVersion, parsed: Parsed<ModModule>) -> Self {
         Self {
@@ -138,8 +147,7 @@ impl ParsedModule {
     pub fn load(&self, db: &dyn Db) -> ParsedModuleRef {
         let parsed = match self.inner.load_full() {
             Some(parsed) => parsed,
-            None => {
-                // Re-parse the file.
+            None => db.files().reparse(|| {
                 let parsed = indexed::IndexedModule::new(parsed_module_impl(
                     db,
                     self.file,
@@ -150,11 +158,20 @@ impl ParsedModule {
                     self.file.path(db)
                 );
 
-                self.inner.store(Some(parsed.clone()));
-                parsed
-            }
+                // Use the first tree published after a miss. If another worker won,
+                // drop our unpublished tree here, while the extra stack is still
+                // available for the recursive destruction of deeply nested nodes.
+                let previous = db.files().update_syntax_slot(|| {
+                    self.inner
+                        .compare_and_swap(&None::<Arc<_>>, Some(parsed.clone()))
+                });
+                previous.as_ref().map_or(parsed, Arc::clone)
+            }),
         };
 
+        if parsed.loads.load(Ordering::Relaxed) <= COLD_LOAD_LIMIT {
+            parsed.loads.fetch_add(1, Ordering::Relaxed);
+        }
         ParsedModuleRef {
             indexed: parsed,
             #[cfg(debug_assertions)]
@@ -179,6 +196,38 @@ impl ParsedModule {
             module: self.load(db),
             clear_on_drop: (!db.system().is_file_open(self.file.path(db))).then(|| self.clone()),
         }
+    }
+
+    pub(crate) fn start_counting_loads(&self) {
+        if let Some(tree) = &*self.inner.load() {
+            tree.loads.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn clear_if_cold(&self, files: &crate::files::Files) {
+        if let Some(tree) = self.inner.load_full()
+            // The first caller might not have loaded its new tree yet.
+            && (1..=COLD_LOAD_LIMIT).contains(&tree.loads.load(Ordering::Relaxed))
+            // Avoid evicting a tree that already has an active reader.
+            && Arc::strong_count(&tree) == 2
+        {
+            self.remove_if_current(files, &tree);
+        }
+    }
+
+    fn remove_if_current(&self, files: &crate::files::Files, tree: &Arc<indexed::IndexedModule>) {
+        files.update_syntax_slot(|| {
+            let previous = self.inner.compare_and_swap(tree, None);
+            let removed = previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, tree));
+            drop(previous);
+            // Readers can race the first strong count check. Once detached,
+            // the tree can no longer acquire new readers through this slot.
+            // Restore it if a reader might otherwise have to recursively
+            // destroy a deep tree on a nearly exhausted stack.
+            if removed && Arc::strong_count(tree) > 1 {
+                self.inner.store(Some(Arc::clone(tree)));
+            }
+        });
     }
 
     /// Clear the parsed module, dropping the AST once all references to it are dropped.
@@ -280,6 +329,7 @@ impl Drop for ParsedModuleGuard {
 
 mod indexed {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU32;
 
     use ruff_python_ast::visitor::source_order::*;
     use ruff_python_ast::*;
@@ -288,6 +338,7 @@ mod indexed {
     /// A wrapper around the AST that allows access to AST nodes by index.
     #[derive(Debug, get_size2::GetSize)]
     pub struct IndexedModule {
+        pub(super) loads: AtomicU32,
         index: IndexedNodes,
         pub parsed: Parsed<ModModule>,
     }
@@ -632,6 +683,8 @@ mod indexed {
 
             let mut inner = Arc::new(IndexedModule {
                 parsed,
+                // Incremental databases and reloaded trees never need a load count.
+                loads: AtomicU32::new(u32::MAX),
                 index: IndexedNodes::default(),
             });
 
@@ -991,6 +1044,9 @@ class C[T](Base, metaclass=Meta):
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "stacker")]
+    use std::sync::Arc;
+
     use crate::Db;
     use crate::PythonFile;
     use crate::files::{system_path_to_file, vendored_path_to_file};
@@ -1019,6 +1075,88 @@ mod tests {
 
         assert!(parsed.has_valid_syntax());
 
+        Ok(())
+    }
+
+    #[cfg(feature = "stacker")]
+    #[test]
+    fn partial_batch_drops_with_check() -> crate::system::Result<()> {
+        if !crate::files::Files::CAN_GROW {
+            return Ok(());
+        }
+        let mut db = TestDb::new();
+        db.write_file("dep.py", "x = 10")?;
+        db.files().freeze();
+        let file = system_path_to_file(&db, "dep.py").unwrap();
+        let module = parsed_module(&db, PythonFile::new(&db, file, PythonVersion::latest_ty()));
+        assert_eq!(Arc::strong_count(&module.inner), 1);
+
+        let sibling = db.files().clone();
+        let check = db.files().track_dependency_syntax().unwrap();
+        sibling.record_parse(file, module);
+        assert_eq!(Arc::strong_count(&module.inner), 2);
+        drop(check);
+        assert_eq!(Arc::strong_count(&module.inner), 1);
+        assert!(sibling.track_dependency_syntax().is_none());
+        sibling.record_parse(file, module);
+        assert_eq!(Arc::strong_count(&module.inner), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "stacker")]
+    #[test]
+    fn collect_dependency_syntax() -> crate::system::Result<()> {
+        if !crate::files::Files::CAN_GROW {
+            return Ok(());
+        }
+        let mut db = TestDb::new();
+        for path in ["idle.py", "busy.py", "project.py", "active.py"] {
+            db.write_file(path, "x = 10")?;
+        }
+        db.files().freeze();
+        let files = db.files();
+        let _check = files.track_dependency_syntax().unwrap();
+        let parse = |path: &str| {
+            let file = system_path_to_file(&db, path).unwrap();
+            parsed_module(&db, PythonFile::new(&db, file, PythonVersion::latest_ty()))
+        };
+        let idle = parse("idle.py");
+        let busy = parse("busy.py");
+        let project = parse("project.py");
+        let active = parse("active.py");
+        let original = idle.load(&db).syntax().clone();
+        let reader = active.load(&db);
+        project.load(&db);
+        for _ in 0..=super::COLD_LOAD_LIMIT {
+            busy.load(&db);
+        }
+
+        files.collect_dependency_syntax(|file| file == project.file);
+        assert!(idle.inner.load().is_none());
+        assert!(project.inner.load().is_some());
+        assert!(active.inner.load().is_some());
+        assert!(busy.inner.load().is_some());
+        assert_eq!(idle.load(&db).syntax(), &original);
+        drop(reader);
+        files.collect_dependency_syntax(|_| false);
+        assert!(idle.inner.load().is_some());
+        Ok(())
+    }
+
+    #[cfg(feature = "stacker")]
+    #[test]
+    fn reader_during_collection() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        db.write_file("dep.py", "x = 10")?;
+        let file = system_path_to_file(&db, "dep.py").unwrap();
+        let module = parsed_module(&db, PythonFile::new(&db, file, PythonVersion::latest_ty()));
+        let tree = module.inner.load_full().unwrap();
+        assert_eq!(Arc::strong_count(&tree), 2);
+        let late = module.load(&db);
+        module.remove_if_current(db.files(), &tree);
+        drop(tree);
+        assert_eq!(Arc::strong_count(&late.indexed), 2);
+        assert!(Arc::ptr_eq(&late.indexed, &module.load(&db).indexed));
         Ok(())
     }
 

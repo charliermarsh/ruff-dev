@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use dashmap::mapref::entry::Entry;
 pub use directory::{
@@ -19,6 +19,7 @@ use crate::diagnostic::{Span, UnifiedFile};
 use crate::file_revision::FileRevision;
 use crate::files::file_root::FileRoots;
 use crate::files::private::FileStatus;
+use crate::parsed::ParsedModule;
 use crate::source::SourceText;
 use crate::system::{
     SystemPath, SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf, deduplicate_nested_paths,
@@ -64,9 +65,18 @@ pub struct Files {
 }
 
 #[derive(Default)]
+struct InitialParses {
+    modules: Mutex<Vec<(File, ParsedModule)>>,
+}
+
+#[derive(Default)]
 struct FilesInner {
     /// Whether inputs on newly created files should be frozen.
     frozen: AtomicBool,
+
+    // A frozen one-shot check owns the queue. Keep only a weak reference here
+    // so even an incomplete final batch is released when the check ends.
+    initial_parses: OnceLock<Weak<InitialParses>>,
 
     /// Lookup table that maps [`SystemPathBuf`]s to salsa interned [`File`] instances.
     ///
@@ -96,6 +106,73 @@ impl Files {
     /// Whether inputs on newly discovered files are frozen.
     pub fn is_frozen(&self) -> bool {
         self.inner.frozen.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "stacker")]
+    pub(crate) const CAN_GROW: bool = psm::psm_stack_manipulation! {
+        yes { !cfg!(target_family = "wasm") }
+        no { cfg!(all(windows, not(miri))) }
+    };
+
+    /// Track first parses for the duration of a frozen project check.
+    /// Only the first checkpoint on this database can start collection.
+    #[must_use]
+    pub fn track_dependency_syntax(&self) -> Option<impl Send + Sync + use<>> {
+        #[cfg(not(feature = "stacker"))]
+        return None::<Arc<InitialParses>>;
+
+        #[cfg(feature = "stacker")]
+        {
+            if !Self::CAN_GROW || !self.is_frozen() {
+                return None;
+            }
+            let queue = Arc::new(InitialParses::default());
+            self.inner.initial_parses.set(Arc::downgrade(&queue)).ok()?;
+            Some(queue)
+        }
+    }
+
+    /// An import chain can use most of the worker stack before a cache miss.
+    /// Rebuilding the node index recursively needs the same stack budget as
+    /// indexing the original parse, even at the bottom of such a chain.
+    pub(crate) fn reparse<T>(&self, parse: impl FnOnce() -> T) -> T {
+        #[cfg(feature = "stacker")]
+        // Even snapshots created before the check may observe an empty slot.
+        if self.inner.initial_parses.get().is_some() {
+            return stacker::grow(crate::STACK_SIZE, parse);
+        }
+        parse()
+    }
+
+    pub(crate) fn record_parse(&self, file: File, module: &ParsedModule) {
+        if let Some(parses) = self.inner.initial_parses.get().and_then(Weak::upgrade) {
+            module.start_counting_loads();
+            parses.modules.lock().unwrap().push((file, module.clone()));
+        }
+    }
+
+    /// Release rarely used dependency syntax between batches of project checks.
+    /// Only initial parses are queued. A tree reloaded later stays cached.
+    pub fn collect_dependency_syntax(&self, is_project_file: impl Fn(File) -> bool) {
+        // Release the lock before looking up files or dropping syntax trees.
+        let Some(queue) = self.inner.initial_parses.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let parses = std::mem::take(&mut *queue.modules.lock().unwrap());
+        for (file, module) in parses {
+            if !is_project_file(file) {
+                module.clear_if_cold(self);
+            }
+        }
+    }
+
+    /// Keep reloaded trees from being published while a collector is deciding
+    /// whether to restore a tree with a late reader. Cache hits never lock.
+    /// Only update the slot here. Parsing and dropping a tree can be expensive.
+    pub(crate) fn update_syntax_slot<T>(&self, update: impl FnOnce() -> T) -> T {
+        let queue = self.inner.initial_parses.get().and_then(Weak::upgrade);
+        let _guard = queue.as_ref().map(|queue| queue.modules.lock().unwrap());
+        update()
     }
 
     fn input_durability(&self, default: Durability) -> Durability {

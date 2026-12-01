@@ -58,8 +58,10 @@ pub trait ParallelIteratorExt: ParallelIterator + Sized {
         db: &ProjectDatabase,
         op: impl Fn(&ProjectDatabase, Self::Item) + Send + Sync,
     ) {
-        self.for_each_with(db.clone(), move |db, item| {
-            salsa::attach_allow_change(db, || op(db, item));
+        // Keep the snapshot out of the Rayon iterator frames. Recursive
+        // semantic analysis needs as much of the worker stack as possible.
+        self.for_each_with(Box::new(db.clone()), move |db, item| {
+            salsa::attach_allow_change(&**db, || op(db, item));
         });
     }
 }

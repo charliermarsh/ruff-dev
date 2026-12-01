@@ -29,6 +29,7 @@ use std::collections::{BTreeSet, hash_set};
 use std::iter::FusedIterator;
 use std::panic::{AssertUnwindSafe, UnwindSafe};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use ty_python_core::ProgramFile;
 use ty_python_core::program::{FallibleStrategy, Program, ProgramSettings, PythonEnvironmentError};
 pub use ty_python_semantic::Db as SemanticDb;
@@ -515,6 +516,8 @@ impl Project {
 
     /// Checks the project and its dependencies according to the project's check mode.
     fn check(self, db: &ProjectDatabase, reporter: &mut dyn ProgressReporter) {
+        const BATCH: usize = 32;
+
         let project_span = tracing::debug_span!("Project::check");
         let _span = project_span.enter();
 
@@ -537,6 +540,13 @@ impl Project {
         let open_files = self.open_files(db);
         let check_start = ruff_db::Instant::now();
 
+        let completed = AtomicUsize::new(0);
+        let collection = match &files {
+            ProjectFiles::Indexed(indexed) if indexed.len() > BATCH => {
+                ruff_db::Db::files(db).track_dependency_syntax()
+            }
+            _ => None,
+        };
         files
             .parallel_checks(db)
             .for_each_with_project_db(db, |db, file| {
@@ -582,6 +592,15 @@ impl Project {
                     Err(io_error) => {
                         reporter.report_checked_file(db, file, std::slice::from_ref(io_error));
                     }
+                }
+
+                // Give related imports time to reuse the same trees before
+                // deciding which dependencies are unlikely to be read again.
+                if let ProjectFiles::Indexed(indexed) = &files
+                    && collection.is_some()
+                    && (completed.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(BATCH)
+                {
+                    ruff_db::Db::files(db).collect_dependency_syntax(|file| indexed.contains(file));
                 }
             });
 
