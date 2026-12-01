@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 use itertools::Itertools;
 use rustc_hash::{FxHashMap, FxHashSet};
+use salsa::plumbing::AsId;
 
 use crate::place::{DefinedPlace, Place};
 use crate::types::callable::CallableTypeKind;
@@ -26,7 +27,8 @@ use crate::types::{
     ApplyTypeMappingVisitor, CallableType, ClassBase, ClassLiteral, ClassType, CycleDetector,
     IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType, LiteralValueTypeKind,
     MaterializationKind, MemberLookupPolicy, PropertyInstanceType, ProtocolInstanceType,
-    SubclassOfInner, SubclassOfType, TypeVarBoundOrConstraints, UnionType, UpcastPolicy,
+    StaticClassLiteral, SubclassOfInner, SubclassOfType, TypeVarBoundOrConstraints, UnionType,
+    UpcastPolicy,
 };
 use crate::{
     Db, Program,
@@ -1460,12 +1462,52 @@ impl<'db> Type<'db> {
     }
 }
 
+/// The exact operands in an active or completed comparison. A pair of ordinary
+/// `TypedDict` classes has just two class IDs to hash and compare. Keep the full
+/// types whenever either operand has type arguments or a different representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RelationOperands<'db> {
+    TypedDicts(StaticClassLiteral<'db>, StaticClassLiteral<'db>),
+    Other(Type<'db>, Type<'db>),
+}
+
+impl<'db> RelationOperands<'db> {
+    fn new(source: Type<'db>, target: Type<'db>) -> Self {
+        if let (
+            Type::TypedDict(TypedDictType::Class(ClassType::NonGeneric(ClassLiteral::Static(
+                left,
+            )))),
+            Type::TypedDict(TypedDictType::Class(ClassType::NonGeneric(ClassLiteral::Static(
+                right,
+            )))),
+        ) = (source, target)
+        {
+            Self::TypedDicts(left, right)
+        } else {
+            Self::Other(source, target)
+        }
+    }
+
+    fn types(self) -> (Type<'db>, Type<'db>) {
+        match self {
+            Self::TypedDicts(left, right) => {
+                let instance = |class| {
+                    Type::TypedDict(TypedDictType::Class(ClassType::NonGeneric(
+                        ClassLiteral::Static(class),
+                    )))
+                };
+                (instance(left), instance(right))
+            }
+            Self::Other(left, right) => (left, right),
+        }
+    }
+}
+
 type TypePairVisitor<'db, 'c> = CycleDetector<
     'db,
     TypeRelation,
     (
-        Type<'db>,
-        Type<'db>,
+        RelationOperands<'db>,
         TypeRelation,
         TypeVarEvaluation,
         TypeVarSet<'db>,
@@ -1489,36 +1531,58 @@ pub(crate) struct HasRelationToVisitor<'db, 'c> {
 
 impl<'db> HasIdentity<'db>
     for (
-        Type<'db>,
-        Type<'db>,
+        RelationOperands<'db>,
         TypeRelation,
         TypeVarEvaluation,
         TypeVarSet<'db>,
     )
 {
-    type Id = (TypeIdentity<'db>, TypeIdentity<'db>, TypeRelation, bool);
+    type Key = u64;
+    type Id = Box<(TypeIdentity<'db>, TypeIdentity<'db>, TypeRelation, bool)>;
+
+    fn active_key(&self, db: &'db dyn Db) -> u64 {
+        // Recursive TypedDict comparisons can have many active pairs. Project both
+        // classes onto their body scopes once per visit, instead of looking them
+        // up for every comparison. As in `may_share_type_identity`, specializations
+        // and decorated classes from the same definition must stay together.
+        if let (
+            Type::TypedDict(TypedDictType::Class(left)),
+            Type::TypedDict(TypedDictType::Class(right)),
+        ) = self.0.types()
+            && let Some(left) = left.class_literal(db).as_static()
+            && let Some(right) = right.class_literal(db).as_static()
+        {
+            // Ignoring generations is safe because matches still use the full checks.
+            return (u64::from(left.body_scope(db).as_id().index()) << 32)
+                | u64::from(right.body_scope(db).as_id().index());
+        }
+        0
+    }
 
     fn is_same_active_visit(&self, other: &Self) -> bool {
         // Comparing a generic method adds its local binders to the inference scope.
         // Returning to the same type pair still closes the cycle. Completed results
         // retain the full scope in their cache key.
-        self.0 == other.0 && self.1 == other.1 && self.2 == other.2 && self.3 == other.3
+        self.0 == other.0 && self.1 == other.1 && self.2 == other.2
     }
 
     fn may_share_identity(&self, db: &'db dyn Db, other: &Self) -> bool {
-        self.0.may_share_type_identity(db, other.0)
-            && self.1.may_share_type_identity(db, other.1)
-            && self.2 == other.2
-            && self.3.is_lazy() == other.3.is_lazy()
+        let (source, target) = self.0.types();
+        let (other_source, other_target) = other.0.types();
+        source.may_share_type_identity(db, other_source)
+            && target.may_share_type_identity(db, other_target)
+            && self.1 == other.1
+            && self.2.is_lazy() == other.2.is_lazy()
     }
 
     fn to_identity(&self, db: &'db dyn Db) -> Self::Id {
-        (
-            self.0.to_type_identity(db),
-            self.1.to_type_identity(db),
-            self.2,
-            self.3.is_lazy(),
-        )
+        let (source, target) = self.0.types();
+        Box::new((
+            source.to_type_identity(db),
+            target.to_type_identity(db),
+            self.1,
+            self.2.is_lazy(),
+        ))
     }
 }
 
@@ -2066,8 +2130,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 if cache_source.is_some()
                     && element.is_typed_dict()
                     && let Some(result) = self.relation_visitor.pairs.completed(&(
-                        source,
-                        element,
+                        RelationOperands::new(source, element),
                         self.relation,
                         self.typevar_evaluation,
                         self.inferable,
@@ -2422,8 +2485,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             .try_visit(
                 db,
                 (
-                    source,
-                    target,
+                    RelationOperands::new(source, target),
                     self.relation,
                     self.typevar_evaluation,
                     // TODO: Track which variables' inferability affects this comparison so we
@@ -2442,7 +2504,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 },
                 work,
             )
-            .unwrap_or_else(|item| self.recursive_type_pair_fallback(db, item.0, item.1))
+            .unwrap_or_else(|_| self.recursive_type_pair_fallback(db, source, target))
     }
 
     fn recursive_type_pair_fallback(

@@ -2633,6 +2633,7 @@ pub(crate) type TypeVarDefaultVisitor<'db> =
 pub(crate) struct VisitTypeVarDefault;
 
 impl<'db> super::cyclic::HasIdentity<'db> for TypeVarInstance<'db> {
+    type Key = ();
     type Id = Self;
 
     fn to_identity(&self, _db: &'db dyn Db) -> Self::Id {

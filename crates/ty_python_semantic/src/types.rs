@@ -754,6 +754,7 @@ type SpecializationVisitor<'db> =
 struct VisitSpecialization;
 
 impl<'db> HasIdentity<'db> for (Type<'db>, TypeVarVariance) {
+    type Key = ();
     type Id = (TypeIdentity<'db>, TypeVarVariance);
 
     fn may_share_identity(&self, db: &'db dyn Db, other: &Self) -> bool {
