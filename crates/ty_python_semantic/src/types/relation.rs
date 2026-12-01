@@ -392,6 +392,32 @@ fn nominal_union_index<'db>(
     Some(index)
 }
 
+/// A bound method exposes its captured receiver through `__self__`, so it can only be
+/// redundant if its receiver is redundant. Leave cycles and nontrivial constraints to
+/// the full comparison, which combines receiver, function and signature constraints.
+#[salsa::tracked(
+    returns(copy),
+    cycle_result=|_, _, _, _, _| false,
+    heap_size=ruff_memory_usage::heap_size,
+)]
+fn incompatible_receivers<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    source: Type<'db>,
+    target: Type<'db>,
+) -> bool {
+    source
+        .has_relation_to(
+            db,
+            &ProgramEnvironment::from_program(program),
+            target,
+            ConstraintSetBuilder::new().unlimited(),
+            TypeVarSet::None,
+            TypeRelation::Redundancy { pure: false },
+        )
+        .is_trivially_never_satisfied()
+}
+
 /// Returns `true` if the assignability check should be computed directly without Salsa memoization.
 const fn should_inline_assignability_check(source: Type<'_>, target: Type<'_>) -> bool {
     source.is_type_var() || matches!(target, Type::TypeVar(_) | Type::LiteralValue(_))
@@ -1083,6 +1109,20 @@ impl<'db> Type<'db> {
 
         if self == other {
             return true;
+        }
+
+        // Looking up different methods on the same union repeats the same comparisons
+        // between captured receivers. Share the early rejection in `check_bound_method_pair`
+        // across method names without caching each pair of bound methods.
+        if let (Type::BoundMethod(source), Type::BoundMethod(target)) = (self, other) {
+            if source.has_distinct_function(db, target) {
+                return false;
+            }
+            let source = source.self_instance(db);
+            let target = target.self_instance(db);
+            if source != target && incompatible_receivers(db, env.program(db), source, target) {
+                return false;
+            }
         }
 
         // Avoid creating a cached relation query for comparisons that class origins alone can

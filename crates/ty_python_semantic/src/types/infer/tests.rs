@@ -1265,6 +1265,44 @@ fn first_public_binding<'db>(db: &'db TestDb, file: File, name: &str) -> Definit
 }
 
 #[test]
+fn bound_method_union_tracks_receiver_inheritance() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    let consumer = "/src/consumer.py";
+    db.write_file(
+        consumer,
+        r#"from typing_extensions import reveal_type
+from dependency import A, B
+
+def select(a: A, b: B, flag: bool):
+    reveal_type(a.method if flag else b.method)
+"#,
+    )?;
+
+    for base in ["Parent", "A", "Parent"] {
+        db.write_file(
+            "/src/dependency.py",
+            format!(
+                r#"class Parent:
+    def method(self) -> int: return 1
+
+class A(Parent): ...
+class B({base}): ...
+"#
+            ),
+        )?;
+
+        let expected = if base == "A" {
+            "bound method A.method() -> int"
+        } else {
+            "(bound method A.method() -> int) | (bound method B.method() -> int)"
+        };
+        assert_revealed_type(&db, consumer, expected);
+    }
+
+    Ok(())
+}
+
+#[test]
 fn star_import_infers_unused_bindings_on_demand() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_files([
