@@ -116,6 +116,11 @@ impl Files {
 
     /// Track first parses for the duration of a frozen project check.
     /// Only the first checkpoint on this database can start collection.
+    ///
+    /// Keep source inputs unchanged while using collected module handles,
+    /// including those for files created before [`Self::freeze`]. A cloned
+    /// [`ParsedModule`] can reload its tree from the current database revision
+    /// after collection, just as it can after [`ParsedModule::clear`].
     #[must_use]
     pub fn track_dependency_syntax(&self) -> Option<impl Send + Sync + use<>> {
         #[cfg(not(feature = "stacker"))]
@@ -132,18 +137,6 @@ impl Files {
         }
     }
 
-    /// An import chain can use most of the worker stack before a cache miss.
-    /// Rebuilding the node index recursively needs the same stack budget as
-    /// indexing the original parse, even at the bottom of such a chain.
-    pub(crate) fn reparse<T>(&self, parse: impl FnOnce() -> T) -> T {
-        #[cfg(feature = "stacker")]
-        // Even snapshots created before the check may observe an empty slot.
-        if self.inner.initial_parses.get().is_some() {
-            return stacker::grow(crate::STACK_SIZE, parse);
-        }
-        parse()
-    }
-
     pub(crate) fn record_parse(&self, file: File, module: &ParsedModule) {
         if let Some(parses) = self.inner.initial_parses.get().and_then(Weak::upgrade) {
             module.start_counting_loads();
@@ -152,7 +145,7 @@ impl Files {
     }
 
     /// Release rarely used dependency syntax between batches of project checks.
-    /// Only initial parses are queued. A tree reloaded later stays cached.
+    /// We queue each initial parse once, so this collector never revisits an entry.
     pub fn collect_dependency_syntax(&self, is_project_file: impl Fn(File) -> bool) {
         // Release the lock before looking up files or dropping syntax trees.
         let Some(queue) = self.inner.initial_parses.get().and_then(Weak::upgrade) else {
@@ -161,18 +154,9 @@ impl Files {
         let parses = std::mem::take(&mut *queue.modules.lock().unwrap());
         for (file, module) in parses {
             if !is_project_file(file) {
-                module.clear_if_cold(self);
+                module.clear_if_cold();
             }
         }
-    }
-
-    /// Keep reloaded trees from being published while a collector is deciding
-    /// whether to restore a tree with a late reader. Cache hits never lock.
-    /// Only update the slot here. Parsing and dropping a tree can be expensive.
-    pub(crate) fn update_syntax_slot<T>(&self, update: impl FnOnce() -> T) -> T {
-        let queue = self.inner.initial_parses.get().and_then(Weak::upgrade);
-        let _guard = queue.as_ref().map(|queue| queue.modules.lock().unwrap());
-        update()
     }
 
     fn input_durability(&self, default: Durability) -> Durability {

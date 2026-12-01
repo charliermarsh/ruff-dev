@@ -1,6 +1,6 @@
 use std::fmt::Formatter;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -123,7 +123,17 @@ pub fn parsed_string_annotation(
 pub struct ParsedModule {
     file: File,
     python_version: PythonVersion,
-    inner: Arc<ArcSwapOption<indexed::IndexedModule>>,
+    inner: Arc<ModuleSlot>,
+}
+
+/// A cached tree and the state shared by all handles to its cache slot.
+/// Reads are lock-free. A collector may temporarily detach a tree and then
+/// put it back if a new reader appeared. Serialize this with explicit clears
+/// and publication so neither operation can be overwritten by restoration.
+struct ModuleSlot {
+    tree: ArcSwapOption<indexed::IndexedModule>,
+    update: Mutex<()>,
+    loads: AtomicU32,
 }
 
 // Lightly used imports often only need their semantic index and a few definitions.
@@ -135,9 +145,11 @@ impl ParsedModule {
         Self {
             file,
             python_version,
-            inner: Arc::new(ArcSwapOption::new(Some(indexed::IndexedModule::new(
-                parsed,
-            )))),
+            inner: Arc::new(ModuleSlot {
+                tree: ArcSwapOption::new(Some(indexed::IndexedModule::new(parsed))),
+                update: Mutex::new(()),
+                loads: AtomicU32::new(u32::MAX),
+            }),
         }
     }
     /// Loads a reference to the parsed module.
@@ -145,9 +157,12 @@ impl ParsedModule {
     /// Note that holding on to the reference will prevent garbage collection
     /// of the AST. This method will reparse the module if it has been collected.
     pub fn load(&self, db: &dyn Db) -> ParsedModuleRef {
-        let parsed = match self.inner.load_full() {
+        let parsed = match self.inner.tree.load_full() {
             Some(parsed) => parsed,
-            None => db.files().reparse(|| {
+            #[cfg(feature = "stacker")]
+            None if self.inner.loads.load(Ordering::Relaxed) != u32::MAX => self.reload_tracked(db),
+            None => {
+                // Re-parse the file.
                 let parsed = indexed::IndexedModule::new(parsed_module_impl(
                     db,
                     self.file,
@@ -158,19 +173,13 @@ impl ParsedModule {
                     self.file.path(db)
                 );
 
-                // Use the first tree published after a miss. If another worker won,
-                // drop our unpublished tree here, while the extra stack is still
-                // available for the recursive destruction of deeply nested nodes.
-                let previous = db.files().update_syntax_slot(|| {
-                    self.inner
-                        .compare_and_swap(&None::<Arc<_>>, Some(parsed.clone()))
-                });
-                previous.as_ref().map_or(parsed, Arc::clone)
-            }),
+                self.inner.tree.store(Some(parsed.clone()));
+                parsed
+            }
         };
 
-        if parsed.loads.load(Ordering::Relaxed) <= COLD_LOAD_LIMIT {
-            parsed.loads.fetch_add(1, Ordering::Relaxed);
+        if self.inner.loads.load(Ordering::Relaxed) <= COLD_LOAD_LIMIT {
+            self.inner.loads.fetch_add(1, Ordering::Relaxed);
         }
         ParsedModuleRef {
             indexed: parsed,
@@ -198,47 +207,76 @@ impl ParsedModule {
         }
     }
 
-    pub(crate) fn start_counting_loads(&self) {
-        if let Some(tree) = &*self.inner.load() {
-            tree.loads.store(0, Ordering::Relaxed);
-        }
+    // Keep this path separate. An editor reload can already be near the
+    // stack limit when it recursively indexes the syntax tree.
+    #[cfg(feature = "stacker")]
+    fn reload_tracked(&self, db: &dyn Db) -> Arc<indexed::IndexedModule> {
+        // The slot stays marked even for a snapshot predating collection
+        // or a reader arriving after the check and its queue have gone away.
+        stacker::grow(crate::STACK_SIZE, || {
+            let parsed =
+                indexed::IndexedModule::new(parsed_module_impl(db, self.file, self.python_version));
+            tracing::debug!(
+                "File `{}` was reparsed after being collected in the current Salsa revision",
+                self.file.path(db)
+            );
+            let previous = {
+                let _update = self.inner.update.lock().unwrap();
+                self.inner
+                    .tree
+                    .compare_and_swap(&None::<Arc<_>>, Some(parsed.clone()))
+            };
+            // A duplicate tree must be dropped while on the extra stack.
+            previous.as_ref().map_or(parsed, Arc::clone)
+        })
     }
 
-    pub(crate) fn clear_if_cold(&self, files: &crate::files::Files) {
-        if let Some(tree) = self.inner.load_full()
+    pub(crate) fn start_counting_loads(&self) {
+        // Only set before publication, for a frozen check on a platform
+        // supporting stack switching. Only the first parse is queued.
+        self.inner.loads.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn clear_if_cold(&self) {
+        if let Some(tree) = self.inner.tree.load_full()
             // The first caller might not have loaded its new tree yet.
-            && (1..=COLD_LOAD_LIMIT).contains(&tree.loads.load(Ordering::Relaxed))
+            && (1..=COLD_LOAD_LIMIT).contains(&self.inner.loads.load(Ordering::Relaxed))
             // Avoid evicting a tree that already has an active reader.
             && Arc::strong_count(&tree) == 2
         {
-            self.remove_if_current(files, &tree);
+            self.remove_if_current(&tree);
         }
     }
 
-    fn remove_if_current(&self, files: &crate::files::Files, tree: &Arc<indexed::IndexedModule>) {
-        files.update_syntax_slot(|| {
-            let previous = self.inner.compare_and_swap(tree, None);
-            let removed = previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, tree));
-            drop(previous);
-            // Readers can race the first strong count check. Once detached,
-            // the tree can no longer acquire new readers through this slot.
-            // Restore it if a reader might otherwise have to recursively
-            // destroy a deep tree on a nearly exhausted stack.
-            if removed && Arc::strong_count(tree) > 1 {
-                self.inner.store(Some(Arc::clone(tree)));
-            }
-        });
+    fn remove_if_current(&self, tree: &Arc<indexed::IndexedModule>) {
+        let _update = self.inner.update.lock().unwrap();
+        let previous = self.inner.tree.compare_and_swap(tree, None);
+        let removed = previous.as_ref().is_some_and(|old| Arc::ptr_eq(old, tree));
+        drop(previous);
+        // Readers can race the first strong count check. Once detached,
+        // the tree can no longer acquire new readers through this slot.
+        // Restore it if a reader might otherwise have to recursively
+        // destroy a deep tree on a nearly exhausted stack.
+        if removed && Arc::strong_count(tree) > 1 {
+            self.inner.tree.store(Some(Arc::clone(tree)));
+        }
     }
 
     /// Clear the parsed module, dropping the AST once all references to it are dropped.
     pub fn clear(&self) {
-        self.inner.store(None);
+        let previous = {
+            let _update = self.inner.update.lock().unwrap();
+            self.inner.tree.swap(None)
+        };
+        drop(previous);
     }
 }
 
 impl std::fmt::Debug for ParsedModule {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ParsedModule").field(&self.inner).finish()
+        f.debug_tuple("ParsedModule")
+            .field(&self.inner.tree)
+            .finish()
     }
 }
 
@@ -258,7 +296,7 @@ impl GetSize for ParsedModule {
 
         // The cache slot stays allocated even after the AST is cleared.
         let slot_size = size_of_val(&*self.inner);
-        let (ast_size, tracker) = self.inner.load().get_heap_size_with_tracker(tracker);
+        let (ast_size, tracker) = self.inner.tree.load().get_heap_size_with_tracker(tracker);
         (slot_size + ast_size, tracker)
     }
 }
@@ -329,7 +367,6 @@ impl Drop for ParsedModuleGuard {
 
 mod indexed {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU32;
 
     use ruff_python_ast::visitor::source_order::*;
     use ruff_python_ast::*;
@@ -338,7 +375,6 @@ mod indexed {
     /// A wrapper around the AST that allows access to AST nodes by index.
     #[derive(Debug, get_size2::GetSize)]
     pub struct IndexedModule {
-        pub(super) loads: AtomicU32,
         index: IndexedNodes,
         pub parsed: Parsed<ModModule>,
     }
@@ -683,8 +719,6 @@ mod indexed {
 
             let mut inner = Arc::new(IndexedModule {
                 parsed,
-                // Incremental databases and reloaded trees never need a load count.
-                loads: AtomicU32::new(u32::MAX),
                 index: IndexedNodes::default(),
             });
 
@@ -1132,14 +1166,14 @@ mod tests {
         }
 
         files.collect_dependency_syntax(|file| file == project.file);
-        assert!(idle.inner.load().is_none());
-        assert!(project.inner.load().is_some());
-        assert!(active.inner.load().is_some());
-        assert!(busy.inner.load().is_some());
+        assert!(idle.inner.tree.load().is_none());
+        assert!(project.inner.tree.load().is_some());
+        assert!(active.inner.tree.load().is_some());
+        assert!(busy.inner.tree.load().is_some());
         assert_eq!(idle.load(&db).syntax(), &original);
         drop(reader);
         files.collect_dependency_syntax(|_| false);
-        assert!(idle.inner.load().is_some());
+        assert!(idle.inner.tree.load().is_some());
         Ok(())
     }
 
@@ -1150,13 +1184,31 @@ mod tests {
         db.write_file("dep.py", "x = 10")?;
         let file = system_path_to_file(&db, "dep.py").unwrap();
         let module = parsed_module(&db, PythonFile::new(&db, file, PythonVersion::latest_ty()));
-        let tree = module.inner.load_full().unwrap();
+        let tree = module.inner.tree.load_full().unwrap();
         assert_eq!(Arc::strong_count(&tree), 2);
         let late = module.load(&db);
-        module.remove_if_current(db.files(), &tree);
+        module.remove_if_current(&tree);
         drop(tree);
         assert_eq!(Arc::strong_count(&late.indexed), 2);
         assert!(Arc::ptr_eq(&late.indexed, &module.load(&db).indexed));
+
+        // Hold the collector's lock across detach and restoration so the
+        // clearing thread can start while the slot is temporarily empty.
+        let update = module.inner.update.lock().unwrap();
+        let detached = module.inner.tree.swap(None).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                module.clear();
+            });
+            start.wait();
+            module.inner.tree.store(Some(detached));
+            drop(update);
+        });
+
+        assert!(module.inner.tree.load().is_none());
+        assert_eq!(Arc::strong_count(&late.indexed), 1);
         Ok(())
     }
 
