@@ -36,6 +36,21 @@ def f(x: f):
 reveal_type(f)  # revealed: def f(x: Unknown) -> Unknown
 ```
 
+## Recursive return annotation
+
+Calling `f` before assigning `Y` makes us infer the signature first. The return annotation depends
+on that same signature. We should still accept the return value and report errors after the call.
+
+```py
+def f() -> "Y":
+    return 0
+
+x = f()
+Y = type(f())
+f()
+missing  # error: [unresolved-reference]
+```
+
 ## A `TypeVar` name depends on its own `__name__`
 
 The name passed to `TypeVar` comes from `T.__name__` in another module. Inferring `T.__name__` leads
