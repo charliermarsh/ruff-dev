@@ -70,6 +70,7 @@ pub use crate::error::{
 pub use crate::parser::ParseOptions;
 
 use crate::parser::Parser;
+use crate::token_storage::TokenStorage;
 
 use ruff_python_ast::token::{Token, TokenFlags, TokenKind, Tokens};
 use ruff_python_ast::{
@@ -85,6 +86,7 @@ pub mod semantic_errors;
 mod string;
 mod token_set;
 mod token_source;
+mod token_storage;
 pub mod typing;
 
 /// Parse a full Python module usually consisting of multiple lines.
@@ -352,7 +354,7 @@ pub fn parse_cells_unchecked(
             .expect("module options should parse into a module");
 
         body.extend(syntax.body);
-        tokens.extend(cell_tokens);
+        tokens.extend(cell_tokens.into_tokens());
         errors.extend(cell_errors);
         unsupported_syntax_errors.extend(cell_unsupported_syntax_errors);
 
@@ -384,7 +386,7 @@ pub fn parse_cells_unchecked(
             range: TextRange::up_to(source.text_len()),
             body,
         },
-        tokens: Tokens::new(tokens),
+        tokens: TokenStorage::Eager(Tokens::new(tokens)),
         errors,
         unsupported_syntax_errors,
     }
@@ -394,7 +396,7 @@ pub fn parse_cells_unchecked(
 #[derive(Debug, PartialEq, Clone, get_size2::GetSize)]
 pub struct Parsed<T> {
     syntax: T,
-    tokens: Tokens,
+    tokens: TokenStorage,
     errors: Vec<ParseError>,
     unsupported_syntax_errors: Vec<UnsupportedSyntaxError>,
 }
@@ -407,7 +409,13 @@ impl<T> Parsed<T> {
 
     /// Returns all the tokens for the parsed output.
     pub fn tokens(&self) -> &Tokens {
-        &self.tokens
+        self.tokens.get()
+    }
+
+    /// Store the token stream compactly until it is first requested. This is
+    /// useful for long-lived syntax trees that are mainly accessed as ASTs.
+    pub fn compact_tokens(&mut self) {
+        self.tokens.compact();
     }
 
     /// Returns a list of syntax errors found during parsing.

@@ -622,7 +622,8 @@ mod indexed {
 
     impl IndexedModule {
         /// Create a new [`IndexedModule`] from the given AST.
-        pub fn new(parsed: Parsed<ModModule>) -> Arc<Self> {
+        pub fn new(mut parsed: Parsed<ModModule>) -> Arc<Self> {
+            parsed.compact_tokens();
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
@@ -1110,6 +1111,34 @@ else:
                 .iter()
                 .any(|event| matches!(event.kind, EventKind::WillExecute { .. }))
         );
+    }
+
+    #[test]
+    fn tokens_across_reparse_and_edit() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        let path = "test.pyi";
+        let original = "def f(x: int, y: str) -> bool: ...\n";
+        let changed = "def f(x: bytes) -> None: ...  # type: ignore\n";
+        db.write_file(path, original)?;
+        let file = system_path_to_file(&db, path).unwrap();
+        let python_file = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        let module = parsed_module(&db, python_file);
+        let before = module.load(&db);
+        module.clear();
+        let reloaded = module.load(&db);
+
+        db.write_file(path, changed)?;
+        let python_file = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        let after = parsed_module(&db, python_file).load(&db);
+
+        // Read all three token streams for the first time after the edit.
+        let parse = |source| {
+            ruff_python_parser::parse_unchecked_source(source, ruff_python_ast::PySourceType::Stub)
+        };
+        assert_eq!(after.tokens(), parse(changed).tokens());
+        assert_eq!(before.tokens(), parse(original).tokens());
+        assert_eq!(reloaded.tokens(), before.tokens());
+        Ok(())
     }
 
     #[test]
