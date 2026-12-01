@@ -464,6 +464,21 @@ impl<'db> GenericAlias<'db> {
         self.origin(db).definition(db)
     }
 
+    // Keep expected-type lookup off the recursive mapping stack. Most nested
+    // aliases have no expected type, and resolving one can require class lookup.
+    #[inline(never)]
+    fn argument_context(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        expected: Type<'db>,
+    ) -> &'db [Type<'db>] {
+        expected
+            .specialization_of(db, env, self.origin(db))
+            .map(|specialization| specialization.types(db))
+            .unwrap_or(&[])
+    }
+
     pub(super) fn apply_type_mapping_impl<'a>(
         self,
         db: &'db dyn Db,
@@ -471,16 +486,26 @@ impl<'db> GenericAlias<'db> {
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
     ) -> Self {
-        let tcx = if type_mapping.is_structural() {
-            &[]
-        } else {
-            tcx.expected_type()
-                .and_then(|ty| ty.specialization_of(db, visitor.env, self.origin(db)))
-                .map(|specialization| specialization.types(db))
-                .unwrap_or(&[])
+        let tcx = match tcx.expected_type() {
+            Some(expected) if !type_mapping.is_structural() => {
+                self.argument_context(db, visitor.env, expected)
+            }
+            _ => &[],
         };
 
         let original_specialization = self.specialization(db);
+        // Only materialization changes dynamic arguments directly. A tuple can
+        // still have individual items to transform even if its element type is Any.
+        if !matches!(type_mapping, TypeMapping::Materialize(_))
+            && original_specialization
+                .types(db)
+                .iter()
+                .all(Type::is_dynamic)
+            && original_specialization.tuple(db).is_none()
+        {
+            return self;
+        }
+
         let specialization =
             original_specialization.apply_type_mapping_impl(db, type_mapping, tcx, visitor);
         if specialization == original_specialization {
