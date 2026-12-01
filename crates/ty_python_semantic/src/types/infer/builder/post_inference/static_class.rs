@@ -72,7 +72,7 @@ use ty_python_core::{
 fn check_class_slots<'db>(
     context: &InferContext<'db, '_>,
     class: StaticClassLiteral<'db>,
-    index: &SemanticIndex<'db>,
+    index: SemanticIndex<'db>,
 ) {
     let db = context.db();
     let has_explicit_slots = class.has_explicit_slots(db);
@@ -145,7 +145,7 @@ pub(crate) fn check_static_class_definitions<'db>(
     context: &InferContext<'db, '_>,
     class: StaticClassLiteral<'db>,
     class_node: &ast::StmtClassDef,
-    index: &SemanticIndex<'db>,
+    index: SemanticIndex<'db>,
     file_expression_type: &impl Fn(&ast::Expr) -> Type<'db>,
 ) {
     let db = context.db();
@@ -1159,7 +1159,7 @@ pub(crate) fn check_static_class_definitions<'db>(
 fn check_inferred_classvars<'db>(
     context: &InferContext<'db, '_>,
     class: StaticClassLiteral<'db>,
-    index: &SemanticIndex<'db>,
+    index: SemanticIndex<'db>,
 ) {
     let db = context.db();
     if !context.is_lint_enabled(&INVALID_TYPE_FORM) {
@@ -1346,7 +1346,7 @@ fn metaclass_namespace_members<'db>(
 fn check_class_namespace_against_metaclass_members<'db>(
     context: &InferContext<'db, '_>,
     class: StaticClassLiteral<'db>,
-    index: &SemanticIndex<'db>,
+    index: SemanticIndex<'db>,
 ) {
     let db = context.db();
     let env = context.program_environment();
@@ -1556,7 +1556,7 @@ fn check_final_class_abstract_methods<'db>(
 fn check_class_final_without_value<'db>(
     context: &InferContext<'db, '_>,
     class: StaticClassLiteral<'db>,
-    index: &SemanticIndex<'db>,
+    index: SemanticIndex<'db>,
 ) {
     // In stub files, bare declarations without values are normal.
     if context.in_stub() {
@@ -1621,7 +1621,7 @@ fn check_class_final_without_value<'db>(
 fn has_binding_in_init<'db>(
     context: &InferContext<'db, '_>,
     class_body_scope: ScopeId<'db>,
-    index: &SemanticIndex<'db>,
+    index: SemanticIndex<'db>,
     name: &str,
 ) -> bool {
     let db = context.db();

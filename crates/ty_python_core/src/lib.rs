@@ -74,14 +74,21 @@ pub use program_file::ProgramFile;
 
 /// Returns the semantic index for `file`.
 ///
-/// Prefer using [`symbol_table`] when working with symbols from a single scope.
-#[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size)]
+/// Prefer using [`place_table`] when working with symbols from a single scope.
 pub fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> SemanticIndex<'db> {
-    let _span = tracing::trace_span!("semantic_index", ?file).entered();
+    #[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size)]
+    fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> SemanticIndexData<'db> {
+        let _span = tracing::trace_span!("semantic_index", ?file).entered();
 
-    let module = parsed_module(db, file.python_file(db)).load(db);
+        let module = parsed_module(db, file.python_file(db)).load(db);
 
-    SemanticIndexBuilder::new(db, file, &module).build()
+        SemanticIndexBuilder::new(db, file, &module).build()
+    }
+
+    SemanticIndex {
+        db,
+        data: semantic_index(db, file),
+    }
 }
 
 /// Returns the place table for a specific `scope`.
@@ -107,7 +114,12 @@ pub fn use_def_map<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<UseDefMap<'
     let program_file = scope.program_file(db);
     let _span = tracing::trace_span!("use_def_map", scope=?scope.as_id(), ?program_file).entered();
     let index = semantic_index(db, program_file);
-    Arc::clone(&index.use_def_maps[scope.file_scope_id(db)])
+    if let Some(map) = &index.data.use_def_maps[scope.file_scope_id(db)] {
+        return Arc::clone(map);
+    }
+    Arc::new(UseDefMap::for_stub_parameters(builder::stub_parameters(
+        db, scope,
+    )))
 }
 
 /// All the bindings made in a loop, which are visible to the entire loop via "loop header
@@ -183,7 +195,7 @@ pub fn attribute_scopes<'db>(
 ) -> impl Iterator<Item = FileScopeId> + 'db {
     let index = semantic_index(db, class_body_scope.program_file(db));
     let class_scope_id = class_body_scope.file_scope_id(db);
-    ChildrenIter::new(&index.scopes, class_scope_id)
+    ChildrenIter::new(&index.data.scopes, class_scope_id)
         .filter_map(move |(child_scope_id, scope)| {
             let (function_scope_id, function_scope) =
                 if scope.node().scope_kind() == ScopeKind::TypeParams {
@@ -279,9 +291,16 @@ pub enum EnclosingSnapshotResult<'map, 'db> {
     NoLongerInEagerContext,
 }
 
+/// A view of the file index that can materialize deferred parameter definitions.
+#[derive(Clone, Copy)]
+pub struct SemanticIndex<'db> {
+    db: &'db dyn Db,
+    data: &'db SemanticIndexData<'db>,
+}
+
 /// The place tables and use-def maps for all scopes in a file.
 #[derive(Debug, get_size2::GetSize, salsa::SalsaValue)]
-pub struct SemanticIndex<'db> {
+struct SemanticIndexData<'db> {
     /// List of all place tables in this file, indexed by scope.
     place_tables: FrozenIndexVec<FileScopeId, Arc<PlaceTable>>,
 
@@ -313,7 +332,10 @@ pub struct SemanticIndex<'db> {
     scope_ids_by_scope: FrozenIndexVec<FileScopeId, ScopeId<'db>>,
 
     /// Use-def map for each scope in this file.
-    use_def_maps: FrozenIndexVec<FileScopeId, Arc<UseDefMap<'db>>>,
+    use_def_maps: FrozenIndexVec<FileScopeId, Option<Arc<UseDefMap<'db>>>>,
+
+    /// Parameter nodes in unchecked stubs, indexed separately from eager definitions.
+    deferred_parameters: FrozenMap<DefinitionNodeKey, (FileScopeId, u32)>,
 
     /// Definitions, lexical scopes and scope-local use IDs recorded at source occurrences.
     ///
@@ -362,15 +384,15 @@ pub struct NarrowingAliasPredicate<'db> {
 impl<'db> SemanticIndex<'db> {
     /// Returns the recorded use of an expression, if it loads a tracked place.
     pub fn try_expression_use_id(
-        &self,
+        self,
         expression: ast::ExprRef<'_>,
     ) -> Option<ast_ids::ScopedUseId> {
-        self.ast_ids.try_use_id(expression)
+        self.data.ast_ids.try_use_id(expression)
     }
 
     /// Returns the [`PlaceUse`](ast_ids::PlaceUse) for an expression that reads an indexed place.
-    pub fn expression_place_use(&self, expr: ast::ExprRef<'_>) -> Option<ast_ids::PlaceUse> {
-        self.ast_ids.place_use(expr)
+    pub fn expression_place_use(self, expr: ast::ExprRef<'_>) -> Option<ast_ids::PlaceUse> {
+        self.data.ast_ids.place_use(expr)
     }
 
     /// Returns the place table for a specific scope.
@@ -378,21 +400,21 @@ impl<'db> SemanticIndex<'db> {
     /// Use the Salsa cached [`place_table()`] query if you only need the
     /// place table for a single scope.
     #[track_caller]
-    pub fn place_table(&self, scope_id: FileScopeId) -> &PlaceTable {
-        &self.place_tables[scope_id]
+    pub fn place_table(self, scope_id: FileScopeId) -> &'db PlaceTable {
+        &self.data.place_tables[scope_id]
     }
 
     /// Shares the existing place table with another per-scope query result.
-    pub fn shared_place_table(&self, scope_id: FileScopeId) -> Arc<PlaceTable> {
-        Arc::clone(&self.place_tables[scope_id])
+    pub fn shared_place_table(self, scope_id: FileScopeId) -> Arc<PlaceTable> {
+        Arc::clone(&self.data.place_tables[scope_id])
     }
 
     /// Returns alias metadata for an alias Name node in a predicate, if one exists.
     pub fn narrowing_alias_predicate(
-        &self,
+        self,
         key: impl Into<ExpressionNodeKey>,
-    ) -> Option<&NarrowingAliasPredicate<'db>> {
-        self.narrowing_alias_predicates.get(&key.into())
+    ) -> Option<&'db NarrowingAliasPredicate<'db>> {
+        self.data.narrowing_alias_predicates.get(&key.into())
     }
 
     /// Returns the use-def map for a specific scope.
@@ -400,8 +422,15 @@ impl<'db> SemanticIndex<'db> {
     /// Use the Salsa cached [`use_def_map()`] query if you only need the
     /// use-def map for a single scope.
     #[track_caller]
-    pub fn use_def_map(&self, scope_id: FileScopeId) -> &UseDefMap<'db> {
-        &self.use_def_maps[scope_id]
+    pub fn use_def_map(self, scope_id: FileScopeId) -> &'db UseDefMap<'db> {
+        self.data.use_def_maps[scope_id]
+            .as_deref()
+            .unwrap_or_else(|| use_def_map(self.db, self.scope_id(scope_id)))
+    }
+
+    fn deferred_definition(self, key: DefinitionNodeKey) -> Option<&'db Definition<'db>> {
+        let (scope, position) = *self.data.deferred_parameters.get(&key)?;
+        Some(&builder::stub_parameters(self.db, self.scope_id(scope))[position as usize].definition)
     }
 
     /// Returns the modules imported anywhere in this file, including their parent packages.
@@ -409,18 +438,18 @@ impl<'db> SemanticIndex<'db> {
     /// This set only considers `import` statements, not `from...import` statements.
     /// See `ModuleLiteralType::available_submodule_attributes` for discussion
     /// of why this analysis is intentionally limited.
-    pub fn imported_modules(&self) -> &FrozenSet<ModuleName> {
-        &self.imported_modules
+    pub fn imported_modules(self) -> &'db FrozenSet<ModuleName> {
+        &self.data.imported_modules
     }
 
     #[track_caller]
-    fn ast_ids(&self) -> &AstIds<'db> {
-        &self.ast_ids
+    fn ast_ids(self) -> &'db AstIds<'db> {
+        &self.data.ast_ids
     }
 
     /// Returns the ID of the `expression`'s enclosing scope.
     #[track_caller]
-    pub fn expression_scope_id<E>(&self, expression: &E) -> FileScopeId
+    pub fn expression_scope_id<E>(self, expression: &E) -> FileScopeId
     where
         E: HasTrackedScope,
     {
@@ -429,11 +458,11 @@ impl<'db> SemanticIndex<'db> {
     }
 
     /// Returns the ID of the `expression`'s enclosing scope.
-    pub fn try_expression_scope_id<E>(&self, expression: &E) -> Option<FileScopeId>
+    pub fn try_expression_scope_id<E>(self, expression: &E) -> Option<FileScopeId>
     where
         E: HasTrackedScope,
     {
-        self.ast_ids.expression_scope(expression)
+        self.data.ast_ids.expression_scope(expression)
     }
 
     /// Returns the scope enclosing the syntactic annotation containing `expression`, if any.
@@ -451,15 +480,17 @@ impl<'db> SemanticIndex<'db> {
     /// `example`'s scope. This method returns `example`'s scope for both, because both expressions
     /// occur in the annotation on `result`.
     pub fn annotation_parent_scope_id(
-        &self,
+        self,
         module: &ParsedModuleRef,
         expression: &impl Ranged,
     ) -> Option<FileScopeId> {
         let index = self
+            .data
             .annotations
             .partition_point(|index| module.get_by_index(*index).start() <= expression.start())
             .checked_sub(1)?;
-        let ast::AnyRootNodeRef::Expr(annotation) = module.get_by_index(self.annotations[index])
+        let ast::AnyRootNodeRef::Expr(annotation) =
+            module.get_by_index(self.data.annotations[index])
         else {
             return None;
         };
@@ -473,26 +504,26 @@ impl<'db> SemanticIndex<'db> {
     /// Returns the [`Scope`] of the `expression`'s enclosing scope.
     #[allow(unused)]
     #[track_caller]
-    pub fn expression_scope(&self, expression: &impl HasTrackedScope) -> &Scope {
-        &self.scopes[self.expression_scope_id(expression)]
+    pub fn expression_scope(self, expression: &impl HasTrackedScope) -> &'db Scope {
+        &self.data.scopes[self.expression_scope_id(expression)]
     }
 
     /// Returns the [`Scope`] with the given id.
     #[track_caller]
-    pub fn scope(&self, id: FileScopeId) -> &Scope {
-        &self.scopes[id]
+    pub fn scope(self, id: FileScopeId) -> &'db Scope {
+        &self.data.scopes[id]
     }
 
     /// Returns the tracked scope for an ID assigned by this index.
-    pub fn scope_id(&self, id: FileScopeId) -> ScopeId<'db> {
-        self.scope_ids_by_scope[id]
+    pub fn scope_id(self, id: FileScopeId) -> ScopeId<'db> {
+        self.data.scope_ids_by_scope[id]
     }
 
-    pub fn scope_ids(&self) -> impl Iterator<Item = ScopeId<'db>> + '_ {
-        self.scope_ids_by_scope.iter().copied()
+    pub fn scope_ids(self) -> impl Iterator<Item = ScopeId<'db>> + 'db {
+        self.data.scope_ids_by_scope.iter().copied()
     }
 
-    pub fn symbol_is_global_in_scope(&self, symbol: ScopedSymbolId, scope: FileScopeId) -> bool {
+    pub fn symbol_is_global_in_scope(self, symbol: ScopedSymbolId, scope: FileScopeId) -> bool {
         self.place_table(scope).symbol(symbol).is_global()
     }
 
@@ -508,7 +539,7 @@ impl<'db> SemanticIndex<'db> {
     /// `nonlocal` declaration (those aren't allowed to resolve to the global scope, so we don't
     /// need to chase them).
     pub fn symbol_resolves_to_global_scope(
-        &self,
+        self,
         symbol: ScopedSymbolId,
         scope: FileScopeId,
     ) -> bool {
@@ -537,21 +568,21 @@ impl<'db> SemanticIndex<'db> {
     }
 
     /// Returns the id of the parent scope.
-    pub fn parent_scope_id(&self, scope_id: FileScopeId) -> Option<FileScopeId> {
+    pub fn parent_scope_id(self, scope_id: FileScopeId) -> Option<FileScopeId> {
         let scope = self.scope(scope_id);
         scope.parent()
     }
 
     /// Returns the parent scope of `scope_id`.
     #[track_caller]
-    pub fn parent_scope(&self, scope_id: FileScopeId) -> Option<&Scope> {
-        Some(&self.scopes[self.parent_scope_id(scope_id)?])
+    pub fn parent_scope(self, scope_id: FileScopeId) -> Option<&'db Scope> {
+        Some(&self.data.scopes[self.parent_scope_id(scope_id)?])
     }
 
     /// Return the [`Definition`] of the class enclosing this method, given the
     /// method's body scope, or `None` if it is not a method.
     pub fn class_definition_of_method(
-        &self,
+        self,
         function_body_scope: FileScopeId,
     ) -> Option<Definition<'db>> {
         let current_scope = self.scope(function_body_scope);
@@ -581,31 +612,35 @@ impl<'db> SemanticIndex<'db> {
             .map(|node_ref| self.expect_single_definition(node_ref))
     }
 
-    pub fn enclosing_lambda_statement(&self, lambda: ExpressionNodeKey) -> Option<Statement<'db>> {
-        self.enclosing_lambda_statements.get(&lambda).copied()
+    pub fn enclosing_lambda_statement(self, lambda: ExpressionNodeKey) -> Option<Statement<'db>> {
+        self.data.enclosing_lambda_statements.get(&lambda).copied()
     }
 
     /// If this is a potentially constraining use of an unannotated collection initializer, returns
     /// its definition.
     pub fn unannotated_collection_initializer(
-        &self,
+        self,
         collection_use: &ast::Expr,
     ) -> Option<Definition<'db>> {
-        self.collections_by_use.get(&collection_use.into()).copied()
+        self.data
+            .collections_by_use
+            .get(&collection_use.into())
+            .copied()
     }
 
     /// Returns all potentially constraining uses of the given unannotated collection initializer.
     pub fn constraining_collection_uses(
-        &self,
+        self,
         collection_def: Definition<'db>,
     ) -> impl Iterator<Item = (Statement<'db>, ExpressionNodeKey)> {
-        self.uses_by_collection
+        self.data
+            .uses_by_collection
             .get(&collection_def)
             .into_iter()
             .flat_map(|uses| uses.iter().copied())
     }
 
-    pub fn is_in_type_checking_block(&self, scope_id: FileScopeId, range: TextRange) -> bool {
+    pub fn is_in_type_checking_block(self, scope_id: FileScopeId, range: TextRange) -> bool {
         self.ancestor_scopes(scope_id).any(|(scope_id, _)| {
             self.use_def_map(scope_id)
                 .is_range_in_type_checking_block(range)
@@ -634,7 +669,7 @@ impl<'db> SemanticIndex<'db> {
     ///
     /// See `SemanticIndexBuilder::visit_boolean_test` for details on how we compute
     /// and store the required data for answering this query during semantic indexing.
-    pub fn is_boolean_test_root(&self, expression: &ast::Expr) -> bool {
+    pub fn is_boolean_test_root(self, expression: &ast::Expr) -> bool {
         self.try_expression_scope_id(expression)
             .is_some_and(|scope| {
                 self.use_def_map(scope)
@@ -643,18 +678,18 @@ impl<'db> SemanticIndex<'db> {
     }
 
     /// Returns an iterator over the descendent scopes of `scope`.
-    fn descendent_scopes(&self, scope: FileScopeId) -> DescendantsIter<'_> {
-        DescendantsIter::new(&self.scopes, scope)
+    fn descendent_scopes(self, scope: FileScopeId) -> DescendantsIter<'db> {
+        DescendantsIter::new(&self.data.scopes, scope)
     }
 
     /// Returns an iterator over the direct child scopes of `scope`.
-    pub fn child_scopes(&self, scope: FileScopeId) -> ChildrenIter<'_> {
-        ChildrenIter::new(&self.scopes, scope)
+    pub fn child_scopes(self, scope: FileScopeId) -> ChildrenIter<'db> {
+        ChildrenIter::new(&self.data.scopes, scope)
     }
 
     /// Returns an iterator over all ancestors of `scope`, starting with `scope` itself.
-    pub fn ancestor_scopes(&self, scope: FileScopeId) -> AncestorsIter<'_> {
-        AncestorsIter::new(&self.scopes, scope)
+    pub fn ancestor_scopes(self, scope: FileScopeId) -> AncestorsIter<'db> {
+        AncestorsIter::new(&self.data.scopes, scope)
     }
 
     /// Returns an iterator over ancestors of `scope` that are visible for name resolution,
@@ -670,9 +705,9 @@ impl<'db> SemanticIndex<'db> {
     /// ```
     /// The `method` function can see the global scope but not the class scope.
     pub fn visible_ancestor_scopes(
-        &self,
+        self,
         scope: FileScopeId,
-    ) -> impl Iterator<Item = (FileScopeId, &Scope)> {
+    ) -> impl Iterator<Item = (FileScopeId, &'db Scope)> {
         self.ancestor_scopes(scope).visible()
     }
 
@@ -681,19 +716,28 @@ impl<'db> SemanticIndex<'db> {
     /// There will only ever be >1 `Definition` associated with a `definition_key`
     /// if the definitions are created by a wildcard (`*`) import.
     #[track_caller]
-    pub fn definitions(&self, definition_key: impl Into<DefinitionNodeKey>) -> &[Definition<'db>] {
-        self.ast_ids
-            .definitions(definition_key.into())
+    pub fn definitions(
+        self,
+        definition_key: impl Into<DefinitionNodeKey>,
+    ) -> &'db [Definition<'db>] {
+        let key = definition_key.into();
+        self.data
+            .ast_ids
+            .definitions(key)
+            .or_else(|| self.deferred_definition(key).map(std::slice::from_ref))
             .expect("definition should be present in the semantic index")
     }
 
     /// Returns the [`definition::Definition`] salsa ingredient(s) for `definition_node`, if any.
     pub fn try_definitions(
-        &self,
+        self,
         definition_node: ast::AnyNodeRef<'_>,
-    ) -> Option<&[Definition<'db>]> {
+    ) -> Option<&'db [Definition<'db>]> {
         let definition_key = DefinitionNodeKey::from_node_ref(definition_node);
-        self.ast_ids.definitions(definition_key)
+        self.data.ast_ids.definitions(definition_key).or_else(|| {
+            self.deferred_definition(definition_key)
+                .map(std::slice::from_ref)
+        })
     }
 
     /// Returns the [`definition::Definition`] salsa ingredient for `definition_key`.
@@ -709,7 +753,7 @@ impl<'db> SemanticIndex<'db> {
     /// node.
     #[track_caller]
     pub fn expect_single_definition(
-        &self,
+        self,
         definition_key: impl Into<DefinitionNodeKey> + std::fmt::Debug + Copy,
     ) -> Definition<'db> {
         let definitions = self.definitions(definition_key);
@@ -723,10 +767,15 @@ impl<'db> SemanticIndex<'db> {
     }
 
     pub fn try_definition(
-        &self,
+        self,
         definition_key: impl Into<DefinitionNodeKey>,
     ) -> Option<Definition<'db>> {
-        self.ast_ids.definition(definition_key.into()).copied()
+        let key = definition_key.into();
+        self.data
+            .ast_ids
+            .definition(key)
+            .or_else(|| self.deferred_definition(key))
+            .copied()
     }
 
     /// Returns the [`Expression`] ingredient for an expression node.
@@ -734,47 +783,52 @@ impl<'db> SemanticIndex<'db> {
     /// standalone-inferable expressions, which we call `add_standalone_expression` for in
     /// `SemanticIndexBuilder`.
     #[track_caller]
-    pub fn expression(&self, expression_key: impl Into<ExpressionNodeKey>) -> Expression<'db> {
-        self.expressions_by_node[&expression_key.into()]
+    pub fn expression(self, expression_key: impl Into<ExpressionNodeKey>) -> Expression<'db> {
+        self.data.expressions_by_node[&expression_key.into()]
     }
 
     pub fn try_expression(
-        &self,
+        self,
         expression_key: impl Into<ExpressionNodeKey>,
     ) -> Option<Expression<'db>> {
-        self.expressions_by_node
+        self.data
+            .expressions_by_node
             .get(&expression_key.into())
             .copied()
     }
 
     /// Returns the [`unpack::Unpack`] ingredient for an unpacking target, if any.
-    pub fn try_unpack(&self, target: impl Into<ExpressionNodeKey>) -> Option<unpack::Unpack<'db>> {
-        self.unpacks_by_target.get(&target.into()).copied()
+    pub fn try_unpack(self, target: impl Into<ExpressionNodeKey>) -> Option<unpack::Unpack<'db>> {
+        self.data.unpacks_by_target.get(&target.into()).copied()
     }
 
-    pub fn is_standalone_expression(&self, expression_key: impl Into<ExpressionNodeKey>) -> bool {
-        self.expressions_by_node
+    pub fn is_standalone_expression(self, expression_key: impl Into<ExpressionNodeKey>) -> bool {
+        self.data
+            .expressions_by_node
             .contains_key(&expression_key.into())
     }
 
     pub fn try_statement(
-        &self,
+        self,
         statement_key: impl Into<StatementNodeKey>,
     ) -> Option<Statement<'db>> {
-        self.statements_by_node.get(&statement_key.into()).copied()
+        self.data
+            .statements_by_node
+            .get(&statement_key.into())
+            .copied()
     }
 
     /// Returns the id of the scope that `node` creates.
     /// This is different from [`definition::Definition::scope`] which
     /// returns the scope in which that definition is defined in.
     #[track_caller]
-    pub fn node_scope(&self, node: NodeWithScopeRef) -> FileScopeId {
-        self.scopes_by_node[&node.node_key()]
+    pub fn node_scope(self, node: NodeWithScopeRef) -> FileScopeId {
+        self.data.scopes_by_node[&node.node_key()]
     }
 
     /// Returns the id of the scope that `node` creates, if it exists.
-    pub fn try_node_scope(&self, node: NodeWithScopeRef) -> Option<FileScopeId> {
-        self.scopes_by_node.get(&node.node_key()).copied()
+    pub fn try_node_scope(self, node: NodeWithScopeRef) -> Option<FileScopeId> {
+        self.data.scopes_by_node.get(&node.node_key()).copied()
     }
 
     /// Returns the id of the scope that the node identified by `key` creates.
@@ -782,14 +836,14 @@ impl<'db> SemanticIndex<'db> {
     /// This is useful when you have a [`NodeWithScopeKey`] constructed from an
     /// [`AstNodeRef`](crate::ast_node_ref::AstNodeRef) and want to avoid loading
     /// the parsed module just to look up the scope.
-    pub fn node_scope_by_key(&self, key: NodeWithScopeKey) -> FileScopeId {
-        self.scopes_by_node[&key]
+    pub fn node_scope_by_key(self, key: NodeWithScopeKey) -> FileScopeId {
+        self.data.scopes_by_node[&key]
     }
 
     /// Checks if there is an import of `__future__.annotations` in the global scope, which affects
     /// the logic for type inference.
-    pub fn has_future_annotations(&self) -> bool {
-        self.has_future_annotations
+    pub fn has_future_annotations(self) -> bool {
+        self.data.has_future_annotations
     }
 
     /// Returns
@@ -799,11 +853,11 @@ impl<'db> SemanticIndex<'db> {
     /// *  a narrowing constraint if there are no bindings, but there is a narrowing constraint for an enclosing scope place.
     /// * `NotFound` if the narrowing constraint / bindings do not exist in the nested scope.
     pub fn enclosing_snapshot(
-        &self,
+        self,
         enclosing_scope: FileScopeId,
         expr: PlaceExprRef,
         nested_scope: FileScopeId,
-    ) -> EnclosingSnapshotResult<'_, 'db> {
+    ) -> EnclosingSnapshotResult<'db, 'db> {
         for (ancestor_scope_id, ancestor_scope) in self.ancestor_scopes(nested_scope) {
             if ancestor_scope_id == enclosing_scope {
                 break;
@@ -811,7 +865,7 @@ impl<'db> SemanticIndex<'db> {
             if !ancestor_scope.is_eager() {
                 if let PlaceExprRef::Symbol(symbol) = expr
                     && let Some(place_id) =
-                        self.place_tables[enclosing_scope].symbol_id(symbol.name())
+                        self.data.place_tables[enclosing_scope].symbol_id(symbol.name())
                 {
                     let key = EnclosingSnapshotKey {
                         enclosing_scope,
@@ -819,15 +873,16 @@ impl<'db> SemanticIndex<'db> {
                         nested_scope,
                         nested_laziness: ScopeLaziness::Lazy,
                     };
-                    if let Some(id) = self.enclosing_snapshots.get(&key) {
-                        return self.use_def_maps[enclosing_scope]
+                    if let Some(id) = self.data.enclosing_snapshots.get(&key) {
+                        return self
+                            .use_def_map(enclosing_scope)
                             .enclosing_snapshot(*id, key.nested_laziness);
                     }
                 }
                 return EnclosingSnapshotResult::NoLongerInEagerContext;
             }
         }
-        let Some(place_id) = self.place_tables[enclosing_scope].place_id(expr) else {
+        let Some(place_id) = self.data.place_tables[enclosing_scope].place_id(expr) else {
             return EnclosingSnapshotResult::NotFound;
         };
         let key = EnclosingSnapshotKey {
@@ -836,14 +891,15 @@ impl<'db> SemanticIndex<'db> {
             nested_scope,
             nested_laziness: ScopeLaziness::Eager,
         };
-        let Some(id) = self.enclosing_snapshots.get(&key) else {
+        let Some(id) = self.data.enclosing_snapshots.get(&key) else {
             return EnclosingSnapshotResult::NotFound;
         };
-        self.use_def_maps[enclosing_scope].enclosing_snapshot(*id, key.nested_laziness)
+        self.use_def_map(enclosing_scope)
+            .enclosing_snapshot(*id, key.nested_laziness)
     }
 
-    pub fn semantic_syntax_errors(&self) -> &[SemanticSyntaxError] {
-        &self.semantic_syntax_errors
+    pub fn semantic_syntax_errors(self) -> &'db [SemanticSyntaxError] {
+        &self.data.semantic_syntax_errors
     }
 }
 
@@ -1162,7 +1218,8 @@ mod tests {
     use std::{assert_matches, cell::Cell};
 
     use ruff_db::{
-        files::{File, system_path_to_file},
+        Db as _,
+        files::{File, system_path_to_file, vendored_path_to_file},
         parsed::ParsedModuleRef,
         system::DbWithWritableSystem as _,
     };
@@ -1637,6 +1694,61 @@ def f(a: str, /, b: str, c: int = 1, *args, d: int = 2, **kwargs):
                 &reference.finish(&mut crate::use_def::UseDefMapInterner::default())
             );
         }
+    }
+
+    #[test]
+    fn frozen_stub_parameters_have_consistent_definitions() {
+        check_frozen_stub_parameters(false);
+    }
+
+    #[test]
+    fn frozen_stub_parameters_can_be_loaded_from_the_use_def_map_first() {
+        check_frozen_stub_parameters(true);
+    }
+
+    fn check_frozen_stub_parameters(map_first: bool) {
+        let db = TestDbBuilder::new().build().unwrap();
+        db.files().freeze();
+        let file = program_file(
+            &db,
+            vendored_path_to_file(&db, "stdlib/builtins.pyi").unwrap(),
+        );
+        let index = semantic_index(&db, file);
+        let module = parsed_module(&db, file.python_file(&db)).load(&db);
+        let mut checked = false;
+        for statement in module.suite() {
+            let ast::Stmt::FunctionDef(function) = statement else {
+                continue;
+            };
+            let scope = index.node_scope(NodeWithScopeRef::Function(function));
+            if index.data.use_def_maps[scope].is_some() {
+                continue;
+            }
+            for parameter in &function.parameters {
+                let symbol = index
+                    .place_table(scope)
+                    .symbol_id(parameter.name())
+                    .unwrap();
+                let definition = if map_first {
+                    use_def_map(&db, index.scope_id(scope))
+                        .first_public_binding(symbol)
+                        .unwrap()
+                } else {
+                    index.expect_single_definition(parameter)
+                };
+                assert_eq!(definition.scope(&db), index.scope_id(scope));
+                assert_eq!(index.expect_single_definition(parameter), definition);
+                assert_eq!(index.try_definition(parameter), Some(definition));
+                let map = use_def_map(&db, index.scope_id(scope));
+                assert_eq!(map.first_public_binding(symbol), Some(definition));
+                assert_eq!(
+                    index.use_def_map(scope).first_public_declaration(symbol),
+                    parameter.annotation().map(|_| definition)
+                );
+                checked = true;
+            }
+        }
+        assert!(checked);
     }
 
     #[test]

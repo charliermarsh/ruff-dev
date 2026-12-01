@@ -919,7 +919,7 @@ pub(super) fn infer_unpack_types<'db>(db: &'db dyn Db, unpack: Unpack<'db>) -> U
 /// Returns `None` if no enclosing class is found.
 pub(crate) fn nearest_enclosing_class<'db>(
     db: &'db dyn Db,
-    semantic: &SemanticIndex<'db>,
+    semantic: SemanticIndex<'db>,
     scope: ScopeId,
 ) -> Option<StaticClassLiteral<'db>> {
     semantic
@@ -966,7 +966,7 @@ pub(crate) fn original_class_type<'db>(
 /// Returns `None` if no enclosing function is found.
 pub(crate) fn nearest_enclosing_function<'db>(
     db: &'db dyn Db,
-    semantic: &SemanticIndex<'db>,
+    semantic: SemanticIndex<'db>,
     scope: ScopeId,
 ) -> Option<FunctionType<'db>> {
     semantic

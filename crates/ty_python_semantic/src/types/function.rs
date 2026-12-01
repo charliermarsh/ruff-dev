@@ -263,7 +263,7 @@ pub(crate) fn is_implicit_classmethod(function_name: &str) -> bool {
 
 /// Look up the function that owns this body scope without querying the semantic index again.
 fn function_node_ref<'db>(
-    index: &'db SemanticIndex<'db>,
+    index: SemanticIndex<'db>,
     body: FileScopeId,
 ) -> &'db AstNodeRef<ast::StmtFunctionDef> {
     index.scope(body).node().expect_function()
@@ -496,7 +496,7 @@ impl<'db> OverloadLiteral<'db> {
     fn previous_overload(
         self,
         db: &'db dyn Db,
-        index: &SemanticIndex<'db>,
+        index: SemanticIndex<'db>,
         node: &ast::StmtFunctionDef,
         definition: Definition<'db>,
     ) -> Option<OverloadLiteral<'db>> {
@@ -647,7 +647,7 @@ impl<'db> OverloadLiteral<'db> {
             literal: OverloadLiteral<'db>,
             node: &ast::StmtFunctionDef,
             scope: FileScopeId,
-            index: &SemanticIndex,
+            index: SemanticIndex,
         ) -> bool {
             let parameters = &node.parameters;
 
@@ -875,7 +875,7 @@ impl<'db> FunctionLiteral<'db> {
     pub(super) fn new(
         db: &'db dyn Db,
         last_definition: OverloadLiteral<'db>,
-        index: &SemanticIndex<'db>,
+        index: SemanticIndex<'db>,
         node: &ast::StmtFunctionDef,
         definition: Definition<'db>,
     ) -> Self {

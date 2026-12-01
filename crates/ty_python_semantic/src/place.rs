@@ -501,7 +501,7 @@ pub(crate) fn symbol<'db>(
 /// Use [`imported_symbol`] to perform the lookup as seen from outside the file (e.g. via imports).
 pub(crate) fn explicit_global_symbol<'db>(
     db: &'db dyn Db,
-    index: &SemanticIndex<'db>,
+    index: SemanticIndex<'db>,
     name: &str,
 ) -> PlaceAndQualifiers<'db> {
     let global = FileScopeId::global();
