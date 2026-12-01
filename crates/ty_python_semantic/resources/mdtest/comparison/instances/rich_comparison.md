@@ -689,3 +689,83 @@ m2 = Money2()
 reveal_type(m2 > 0)  # revealed: bool
 reveal_type(m2 > Money2())  # revealed: bool
 ```
+
+## Comparisons between recursive TypedDicts
+
+Equality and inequality return `bool` in both operand orders. A structural subtype on the right does
+not make ordering comparisons valid.
+
+```py
+from typing import TypedDict
+
+class Tree(TypedDict):
+    child: "Tree | None"
+
+class NamedTree(Tree):
+    name: str
+
+def compare(tree: Tree, named: NamedTree):
+    reveal_type(tree == named)  # revealed: bool
+    reveal_type(named == tree)  # revealed: bool
+    reveal_type(tree != named)  # revealed: bool
+    reveal_type(named != tree)  # revealed: bool
+    tree < named  # error: [unsupported-operator]
+    named > tree  # error: [unsupported-operator]
+```
+
+## A custom comparison method can override its declared return type
+
+In this custom typeshed, `TypedDict` equality uses a bound property setter. Its annotation says
+`bool`, but ty models the setter by returning a property that stores the argument. The reflected
+call can store the left operand, so the stored value need not have the child's extra key.
+
+```toml
+[environment]
+typeshed = "/typeshed"
+```
+
+`/typeshed/stdlib/builtins.pyi`:
+
+```pyi
+class object: ...
+class int: ...
+class bool: ...
+
+class property:
+    def setter(self, f: object, /) -> bool: ...
+```
+
+`/typeshed/stdlib/typing.pyi`:
+
+```pyi
+class _SpecialForm: ...
+
+TypedDict: _SpecialForm
+```
+
+`/typeshed/stdlib/_typeshed/__init__.pyi`:
+
+```pyi
+...
+```
+
+`/typeshed/stdlib/_typeshed/_type_checker_internals.pyi`:
+
+```pyi
+class TypedDictFallback:
+    __eq__ = property().setter
+```
+
+```py
+from typing import TypedDict
+
+class Base(TypedDict):
+    x: int
+
+class Child(Base):
+    y: int
+
+def compare(left: Base, right: Child):
+    direct: Child = left.__eq__(right).fset  # no diagnostic
+    both: Child = (left == right).fset  # error: [invalid-assignment]
+```

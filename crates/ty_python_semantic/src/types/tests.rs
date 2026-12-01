@@ -1346,3 +1346,56 @@ type H[T] = G[T]
         "Divergent",
     );
 }
+
+#[test]
+fn equality_on_imported_typed_dicts_skips_schema_comparison() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_dedented(
+        "/src/client.py",
+        "
+        from provider import a, b
+
+        equal = a == b
+        different = a != b
+        ",
+    )?;
+    let client = system_path_to_file(&db, "/src/client.py")?;
+    let schemas = "
+        from typing import TypedDict
+        class A(TypedDict):
+            tag: str
+        class B(TypedDict):
+            tag: str
+        a: A
+        b: B
+    ";
+    let classes = "
+        class A:
+            def __eq__(self, other: object) -> str: ...
+            def __ne__(self, other: object) -> bytes: ...
+        class B(A):
+            def __eq__(self, other: object) -> int: ...
+            def __ne__(self, other: object) -> int: ...
+        a: A
+        b: B
+    ";
+
+    // An edit can replace the fallback methods with operators that require both
+    // dispatch results. The client should pick up that change without a reload.
+    for (provider, equal, different) in [
+        (schemas, "bool", "bool"),
+        (classes, "str | int", "bytes | int"),
+        (schemas, "bool", "bool"),
+    ] {
+        db.write_dedented("/src/provider.pyi", provider)?;
+        let env = db.program_environment();
+        let file = ProgramFile::new(&db, client, env.program(&db));
+        for (name, expected) in [("equal", equal), ("different", different)] {
+            let result = global_symbol(&db, file, name).place.expect_type();
+            assert_eq!(result.display(&db, &env).to_string(), expected);
+        }
+        let events = db.take_salsa_events();
+        assert_function_query_was_not_run_by_name(&db, "class_based_items", None, &events);
+    }
+    Ok(())
+}

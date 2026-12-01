@@ -147,6 +147,56 @@ fn reflected_method_priority<'db>(
     }
 }
 
+/// Avoid a structural subtype check across both recursive schemas when
+/// neither dispatch order could change the comparison's return type.
+/// Keep member lookup state off the stack during recursive operator calls.
+#[inline(never)]
+fn typed_dict_comparison_returns_bool<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    left: Type<'db>,
+    right: Type<'db>,
+    dunder: &'static str,
+    policy: MemberLookupPolicy,
+) -> bool {
+    // Require a common TypedDict base module first so the probe never loads
+    // a different fallback method that normal dispatch could have skipped.
+    let base_module = |ty: Type<'db>| {
+        ty.as_typed_dict()?
+            .defining_class()?
+            .class_literal(db)
+            .as_static()?
+            .typed_dict_module(db)
+    };
+    let returns_bool = |receiver: Type<'db>| {
+        let member = receiver.member_lookup_with_policy(
+            db,
+            env,
+            dunder,
+            policy | MemberLookupPolicy::NO_INSTANCE_FALLBACK,
+        );
+        // Only trust ordinary methods from our bundled stubs. A custom typeshed
+        // can alias a method whose call result overrides its annotated return type.
+        if let Some(Type::BoundMethod(method)) = member.ignore_possibly_undefined()
+            && method.self_instance(db) == receiver
+            && let Some(function) = method.function(db)
+            && function.file(db).path(db).is_vendored_path()
+            && function.name(db).as_str() == dunder
+            && function.known(db).is_none()
+            && let [signature] = function.signature(db).overloads.as_slice()
+        {
+            signature.return_ty.is_bool(db)
+        } else {
+            false
+        }
+    };
+
+    let Some(module) = base_module(left) else {
+        return false;
+    };
+    base_module(right) == Some(module) && returns_bool(left) && returns_bool(right)
+}
+
 impl<'db> Type<'db> {
     /// Return the result of dispatching a rich comparison method between two operands.
     ///
@@ -192,7 +242,16 @@ impl<'db> Type<'db> {
                 .ok()
         };
 
-        match reflected_method_priority(db, env, left, right) {
+        // Only equality and inequality use the same method in both directions.
+        let priority = if left != right
+            && dunder == reflected_dunder
+            && typed_dict_comparison_returns_bool(db, env, left, right, dunder, policy)
+        {
+            ReflectedMethodPriority::Never
+        } else {
+            reflected_method_priority(db, env, left, right)
+        };
+        match priority {
             ReflectedMethodPriority::Never => call_dunder(dunder, left, right)
                 .or_else(|| call_dunder(reflected_dunder, right, left)),
             ReflectedMethodPriority::Possibly => {
