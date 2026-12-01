@@ -1463,7 +1463,7 @@ impl<'db> Type<'db> {
 }
 
 /// The exact operands in an active or completed comparison. A pair of ordinary
-/// TypedDict classes has just two class IDs to hash and compare. Keep the full
+/// `TypedDict` classes has just two class IDs to hash and compare. Keep the full
 /// types whenever either operand has type arguments or a different representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RelationOperands<'db> {
