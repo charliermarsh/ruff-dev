@@ -800,6 +800,13 @@ impl<'db> ProtocolInstanceType<'db> {
 /// An item that provides the identity used to detect active recursive cycles.
 pub trait HasIdentity<'db>: PartialEq {
     type Id: PartialEq;
+    type Key: Default + PartialEq;
+
+    /// A cheap projection for comparing active visits. Items that match exactly or
+    /// can share a recursive identity must always produce the same key.
+    fn active_key(&self, _db: &'db dyn Db) -> Self::Key {
+        Self::Key::default()
+    }
 
     /// Returns whether revisiting this item should use the detector's recursion fallback.
     /// Completed visits are cached using the full item.
@@ -820,6 +827,7 @@ pub trait HasIdentity<'db>: PartialEq {
 }
 
 impl<'db> HasIdentity<'db> for Type<'db> {
+    type Key = ();
     type Id = TypeIdentity<'db>;
 
     fn may_share_identity(&self, db: &'db dyn Db, other: &Self) -> bool {
@@ -834,6 +842,7 @@ impl<'db> HasIdentity<'db> for Type<'db> {
 pub(crate) type PairVisitor<'db, Tag, C> = CycleDetector<'db, Tag, (Type<'db>, Type<'db>), C, 1>;
 
 impl<'db> HasIdentity<'db> for (Type<'db>, Type<'db>) {
+    type Key = ();
     type Id = (TypeIdentity<'db>, TypeIdentity<'db>);
 
     fn may_share_identity(&self, db: &'db dyn Db, other: &Self) -> bool {
@@ -849,6 +858,7 @@ impl<'db, Context> HasIdentity<'db> for (Type<'db>, Context, Type<'db>)
 where
     Context: Copy + PartialEq,
 {
+    type Key = ();
     type Id = (TypeIdentity<'db>, Context, TypeIdentity<'db>);
 
     fn may_share_identity(&self, db: &'db dyn Db, other: &Self) -> bool {
@@ -968,15 +978,22 @@ where
 
     fn begin_active_visit(&self, db: &'db dyn Db, item: T) -> CycleDetectorVisit<T, R> {
         let seen = self.seen.borrow();
-        if seen
+        let key = item.active_key(db);
+        // Most new pairs have no candidate. Search for the first possible
+        // match once, before either the exact or the recursive identity scan.
+        let first = seen
             .iter()
+            .position(|active| active.key == key)
+            .unwrap_or(seen.len());
+        let candidates = seen[first..].iter();
+        if candidates
+            .clone()
             .any(|active| item.is_same_active_visit(&active.item))
         {
             return CycleDetectorVisit::Ready(self.fallback.clone());
         }
 
-        let mut candidates = seen
-            .iter()
+        let mut candidates = candidates
             .filter(|active| item.may_share_identity(db, &active.item))
             .peekable();
         let identity = if candidates.peek().is_none() {
@@ -996,6 +1013,7 @@ where
 
         self.seen.borrow_mut().push(ActiveCycleDetectorVisit {
             item: item.clone(),
+            key,
             identity,
         });
         CycleDetectorVisit::Pending(item)
@@ -1018,6 +1036,7 @@ where
 
 struct ActiveCycleDetectorVisit<'db, T: HasIdentity<'db>> {
     item: T,
+    key: T::Key,
     identity: OnceCell<T::Id>,
 }
 
@@ -1296,6 +1315,7 @@ mod tests {
     type Detector<'db> = CycleDetector<'db, TestVisit, u8, u8, 1>;
 
     impl<'db> HasIdentity<'db> for u8 {
+        type Key = ();
         type Id = Self;
 
         fn to_identity(&self, _db: &'db dyn Db) -> Self::Id {
@@ -1333,6 +1353,7 @@ mod tests {
     }
 
     impl<'db> HasIdentity<'db> for CountingIdentityItem<'_> {
+        type Key = ();
         type Id = u8;
 
         fn may_share_identity(&self, _db: &'db dyn Db, other: &Self) -> bool {
@@ -1349,6 +1370,7 @@ mod tests {
     struct ConstantIdentityItem(u8);
 
     impl<'db> HasIdentity<'db> for ConstantIdentityItem {
+        type Key = ();
         type Id = ();
 
         fn to_identity(&self, _db: &'db dyn Db) -> Self::Id {}
@@ -1675,6 +1697,45 @@ class RecursivePropertySetter[T](Protocol):
 
         assert_eq!(detector.visit(db, 2, || 40), 20);
         assert_eq!(detector.visit(db, 3, || 40), 30);
+    }
+
+    #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+    struct KeyedItem(u8);
+
+    impl<'db> HasIdentity<'db> for KeyedItem {
+        type Key = u8;
+        type Id = u8;
+
+        fn active_key(&self, _db: &'db dyn Db) -> Self::Key {
+            self.0 % 2
+        }
+
+        fn to_identity(&self, _db: &'db dyn Db) -> Self::Id {
+            assert_ne!(self.0, 1, "the unmatched prefix needs no identity");
+            self.0 % 4
+        }
+    }
+
+    #[test]
+    fn active_key_collisions_preserve_both_cycle_fallbacks() {
+        let db = setup_db();
+        let db = &db;
+        let detector = CycleDetector::<TestVisit, KeyedItem, u8, 1>::new(0);
+        let lookup = |value| detector.try_visit(db, KeyedItem(value), |_| true, || 42);
+
+        detector.visit(db, KeyedItem(1), || {
+            detector.visit(db, KeyedItem(2), || {
+                // 4 shares a key with 2 but has a distinct recursive identity.
+                detector.visit(db, KeyedItem(4), || {
+                    assert_eq!(lookup(4), Ok(0));
+                    assert_eq!(lookup(6), Err(KeyedItem(6)));
+                    21
+                })
+            })
+        });
+
+        assert_eq!(lookup(4), Ok(21));
+        assert_eq!(lookup(6), Ok(42));
     }
 
     #[test]

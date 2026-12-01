@@ -2578,6 +2578,7 @@ impl<'db> InferSpecialization<'db> {
 }
 
 impl<'db> HasIdentity<'db> for InferSpecialization<'db> {
+    type Key = ();
     type Id = (
         (TypeIdentity<'db>, Box<[TypeVarVariance]>),
         TypeVarVariance,

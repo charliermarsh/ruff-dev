@@ -34,6 +34,7 @@ struct MergeAmbiguousReturns;
 struct ReturnTypes<'db>(Box<[Type<'db>]>);
 
 impl<'db> HasIdentity<'db> for ReturnTypes<'db> {
+    type Key = ();
     type Id = Box<[TypeIdentity<'db>]>;
 
     fn may_share_identity(&self, db: &'db dyn Db, other: &Self) -> bool {
