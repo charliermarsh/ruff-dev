@@ -3324,6 +3324,44 @@ mod tests {
     }
 
     #[test]
+    fn specialize_shared_union_elements_after_edit() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        db.write_dedented(
+            "/src/consumer.py",
+            "
+            from model import Box
+
+            value = Box[bytes]().value
+            ",
+        )?;
+        let file = ruff_db::files::system_path_to_file(&db, "/src/consumer.py")?;
+
+        // The first and last annotations share the inner list with the outer union.
+        // Changing the inner list must still specialize its argument.
+        for (argument, expected) in [
+            ("int", "list[int]"),
+            ("T", "list[bytes]"),
+            ("tuple[T]", "list[tuple[bytes]]"),
+            ("int", "list[int]"),
+        ] {
+            db.write_file(
+                "/src/model.pyi",
+                format!(
+                    "class Box[T]:\n    value: dict[str, list[{argument}] | None] | list[int]\n"
+                ),
+            )?;
+            let env = db.program_environment();
+            let module = ProgramFile::new(&db, file, env.program(&db));
+            let value = global_symbol(&db, module, "value").place.expect_type();
+            assert_eq!(
+                value.display(&db, &env).to_string(),
+                format!("dict[str, {expected} | None] | list[int]")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn map_preserves_alias_unpacking_behavior() {
         let mut db = setup_db();
         db.write_dedented("/src/a.py", "type Alias = int").unwrap();
