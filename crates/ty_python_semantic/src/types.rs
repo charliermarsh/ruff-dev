@@ -10333,6 +10333,15 @@ impl<'db> Type<'db> {
                     }
                 }
                 Type::Callable(callable) => Some(callable.signatures(db)),
+                // Nested generic arguments often alternate between nominal instances
+                // and unions. Neither needs ParamSpec expansion or a visitor guard
+                // for specialization. Keep union mapping in one place so it can
+                // stay inlined in `map_type` for other recursive transformations.
+                Type::NominalInstance(instance) => {
+                    return instance.apply_type_mapping_impl(db, type_mapping, tcx, visitor);
+                }
+                Type::Union(_) => return self.map_type(db, type_mapping, tcx, visitor),
+                Type::Dynamic(_) | Type::LiteralValue(_) => return self,
                 _ => None,
             };
 
