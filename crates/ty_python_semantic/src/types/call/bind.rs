@@ -85,13 +85,14 @@ use crate::types::visitor::{
     walk_non_atomic_type, walk_type_with_recursion_guard,
 };
 use crate::types::{
-    BoundTypeVarInstance, CallableType, CallableTypes, ClassLiteral, CycleDetector,
+    BoundTypeVarInstance, CallableType, CallableTypes, ClassLiteral, ClassType, CycleDetector,
     DATACLASS_FLAGS, DataclassFlags, DataclassParams, DynamicType, GenericAlias,
     InternedConstraintSet, IntersectionType, KnownBoundMethodType, KnownClass, KnownInstanceType,
-    LiteralValueTypeKind, NominalInstanceType, ParamSpecValue, PropertyInstanceType, RecursiveType,
-    StringLiteralType, TypeAliasType, TypeContext, TypeIdentity, TypeMapping, TypePair,
-    TypeVarBoundOrConstraints, TypeVarVariance, UnionAccumulator, UnionBuilder, UnionType,
-    WrapperDescriptorKind, enums, factory_name_literal, is_property_method, list_members,
+    LiteralValueTypeKind, NominalInstanceType, ParamSpecValue, PropertyInstanceType,
+    ProtocolInstanceType, RecursiveType, StringLiteralType, SubclassOfInner, TypeAliasType,
+    TypeContext, TypeIdentity, TypeMapping, TypePair, TypeVarBoundOrConstraints, TypeVarVariance,
+    UnionAccumulator, UnionBuilder, UnionType, WrapperDescriptorKind, enums, factory_name_literal,
+    is_property_method, list_members,
 };
 use crate::{DisplaySettings, FxOrderSet};
 use ruff_db::diagnostic::{Annotation, Diagnostic, Span, SubDiagnostic, SubDiagnosticSeverity};
@@ -3593,6 +3594,69 @@ struct OverloadFilterCandidate<'db> {
 }
 
 impl<'db> OverloadFilterCandidate<'db> {
+    /// An instance's `__class__` must match the class bounds of a protocol
+    /// property. The property is always present on `object`, but its type
+    /// can be too broad.
+    fn class_property_excludes_object(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        protocol: ProtocolInstanceType<'db>,
+    ) -> bool {
+        let interface = protocol.interface(db);
+        if interface.materialization_kind().is_some()
+            || interface.member_count(db) != 1
+            || !interface.member_is_property(db, "__class__")
+        {
+            return false;
+        }
+
+        // Only inspect a directly declared property. Inherited requirements
+        // may need substitution in the subclass before we can compare them.
+        let Some(origin) = protocol.class_origin(db) else {
+            return false;
+        };
+        let Some((class, None)) = origin.static_class_literal(db) else {
+            return false;
+        };
+        let Some(member) = interface.member_by_name(db, "__class__") else {
+            return false;
+        };
+        let Some(definition) = member.definition() else {
+            return false;
+        };
+        if definition.scope(db) != class.body_scope(db) {
+            return false;
+        }
+
+        // Stay within nominal bounds to avoid unfolding recursive protocols.
+        // Even an annotation like `type[float]` can be a union of class types.
+        let Place::Defined(target) = interface.instance_member(db, env, "__class__").place else {
+            return false;
+        };
+        let bounds = match target.ty {
+            Type::Union(union) => union.elements(db),
+            _ => std::slice::from_ref(&target.ty),
+        };
+        for bound in bounds {
+            let Type::SubclassOf(class) = bound else {
+                return false;
+            };
+            let SubclassOfInner::Class(ClassType::NonGeneric(ClassLiteral::Static(literal))) =
+                class.subclass_of()
+            else {
+                return false;
+            };
+            if literal.is_protocol(db) {
+                return false;
+            }
+        }
+        let Place::Defined(source) = Type::object().member(db, env, "__class__").place else {
+            return false;
+        };
+        source.definedness == Definedness::AlwaysDefined
+            && !source.ty.is_assignable_to(db, env, target.ty)
+    }
+
     /// Returns true for parameter types that exclude `object` even when unioned together.
     ///
     /// Complementary intersections can cover `object` together, and `object()` satisfies
@@ -3607,10 +3671,15 @@ impl<'db> OverloadFilterCandidate<'db> {
             return false;
         };
         let excludes_object = |ty| match ty {
-            Type::LiteralValue(_) => true,
+            Type::LiteralValue(_)
+            | Type::ClassLiteral(_)
+            | Type::GenericAlias(_)
+            | Type::SubclassOf(_)
+            | Type::TypedDict(_) => true,
             Type::NominalInstance(instance) => !instance.is_object(),
             Type::ProtocolInstance(protocol) => {
                 !has_all_protocol_members_defined(db, env, Type::object(), Type::object(), protocol)
+                    || Self::class_property_excludes_object(db, env, protocol)
             }
             _ => false,
         };
@@ -3647,39 +3716,72 @@ impl<'db> OverloadFilter<'db> {
         cached(db, self).unwrap_or_else(|| self.compute_covering_prefix_len(db))
     }
 
-    /// Returns true if one argument rules out every prefix that omits the last overload.
+    /// Bound the first covering prefix without normalizing parameter unions.
     ///
-    /// For example, consider overloads accepting `str`, `bytes`, and `object`, in that order.
-    /// The top materialization of `Any` is `object`. Neither `str` nor `str | bytes` covers
-    /// it, so we can keep all three overloads without building the union.
-    ///
-    /// `arguments` is the fixed-length tuple of top materializations for `group`.
-    fn can_rule_out_shorter_prefixes(
+    /// Each materialized argument containing a plain object forces us to include at
+    /// least one parameter that can accept it. If none does, skip the whole group.
+    /// Otherwise, if the lower bound gives us a universal parameter in every slot,
+    /// we have found the exact prefix length. A change in context can change the
+    /// argument types, so only apply the bound to the current group.
+    fn known_covering_prefix(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        group: &[OverloadFilterCandidate<'db>],
+        group: std::ops::Range<usize>,
         arguments: &TupleSpec<'db>,
         max_slot_count: usize,
-    ) -> bool {
-        // Contextual inference can give the same argument different types in other groups.
-        if group.len() != self.candidates(db).len() - 1 {
-            return false;
-        }
-
+    ) -> Option<usize> {
         // Both tuples omit empty slots. If every argument slot is present, a prefix that
         // omits a parameter slot fails on length, and all other prefixes align by index.
         let arguments = arguments.fixed_elements();
         if arguments.len() != max_slot_count {
-            return false;
+            return None;
         }
 
-        arguments.enumerate().any(|(index, argument)| {
-            argument.is_object()
-                && group
-                    .iter()
-                    .all(|candidate| candidate.excludes_object_at(db, env, index))
-        })
+        let candidates = &self.candidates(db)[..group.end];
+        let mut lower_bound = group.start + 1;
+        for (index, argument) in arguments.enumerate() {
+            // A purely negative intersection such as `~None` still contains
+            // a plain object when all excluded types are narrower classes.
+            let contains_object = argument.is_object()
+                || matches!(argument, Type::Intersection(intersection)
+                if intersection.positive(db).is_empty()
+                    && intersection.negative(db).iter().all(|ty| match ty {
+                        Type::NominalInstance(instance) => !instance.is_object(),
+                        Type::ClassLiteral(_) | Type::SubclassOf(_) => true,
+                        _ => false,
+                    }));
+            if !contains_object {
+                continue;
+            }
+            let Some(first) = candidates
+                .iter()
+                .position(|candidate| !candidate.excludes_object_at(db, env, index))
+            else {
+                return Some(group.end + 1);
+            };
+            lower_bound = lower_bound.max(first + 1);
+        }
+
+        if lower_bound == 1 {
+            return None;
+        }
+
+        // A dynamic arm survives redundancy reduction unless another dynamic
+        // type or `object` takes its place. A divergent cycle marker is provisional.
+        let universal = |ty: &Type<'db>| ty.is_non_divergent_dynamic() || ty.is_object();
+        (0..max_slot_count)
+            .all(|index| {
+                candidates[..lower_bound].iter().any(|candidate| {
+                    candidate.slots.get(index).is_some_and(|slot| {
+                        match slot.parameter.expand_top_level_aliases(db, env) {
+                            Type::Union(union) => union.elements(db).iter().any(universal),
+                            ty => universal(&ty),
+                        }
+                    })
+                })
+            })
+            .then_some(lower_bound)
     }
 
     fn compute_covering_prefix_len(self, db: &'db dyn Db) -> usize {
@@ -3700,6 +3802,7 @@ impl<'db> OverloadFilter<'db> {
         // Variadic contributions come from the entire candidate set. Only the ordinary
         // argument types can change between prefixes, through contextual inference.
         let mut prefix_len = 0;
+        let mut built = 0;
         for group in candidates[..candidates.len() - 1].chunk_by(|left, right| {
             left.slots
                 .iter()
@@ -3731,17 +3834,32 @@ impl<'db> OverloadFilter<'db> {
                     .map(UnionBuilder::build),
             );
 
-            if self.can_rule_out_shorter_prefixes(db, env, group, &argument_types, max_slot_count) {
-                return candidates.len();
+            let end = prefix_len + group.len();
+            if let Some(prefix) = self.known_covering_prefix(
+                db,
+                env,
+                prefix_len..end,
+                &argument_types,
+                max_slot_count,
+            ) {
+                if prefix <= end {
+                    return prefix;
+                }
+                prefix_len = end;
+                continue;
             }
 
             let top_materialized_argument_type =
                 Type::tuple(TupleType::new(db, env, &argument_types));
             for current in group {
                 prefix_len += 1;
-                for (builder, slot) in union_parameter_types.iter_mut().zip(&current.slots) {
-                    builder.add_in_place(slot.parameter);
+                // Catch up in declaration order if we skipped any earlier groups.
+                for candidate in &candidates[built..prefix_len] {
+                    for (builder, slot) in union_parameter_types.iter_mut().zip(&candidate.slots) {
+                        builder.add_in_place(slot.parameter);
+                    }
                 }
+                built = prefix_len;
 
                 let parameter_types = Type::heterogeneous_tuple(
                     db,
