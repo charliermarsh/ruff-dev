@@ -54,6 +54,12 @@ fn write_zipped_typeshed_to(writer: File) -> ZipResult<File> {
         .compression_method(method)
         .unix_permissions(0o644);
 
+    // ZIP streams each entry without telling Zstd its size up front. Even a small
+    // stub then needs a full decoding window. Level 1 keeps this window at
+    // 512 KiB instead of the default 2 MiB for each concurrent reader.
+    #[cfg(feature = "zstd")]
+    let options = options.compression_level(Some(1));
+
     for entry in walkdir::WalkDir::new(TYPESHED_SOURCE_DIR) {
         let dir_entry = entry.unwrap();
         let absolute_path = dir_entry.path();
