@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
@@ -11,6 +12,7 @@ use ruff_python_parser::{
     ParseError, ParseErrorType, ParseOptions, Parsed, parse_cells_unchecked,
     parse_string_annotation, parse_unchecked,
 };
+use rustc_hash::FxHashMap;
 
 use crate::files::File;
 use crate::source::{read_source_text, source_text};
@@ -110,6 +112,72 @@ pub fn parsed_string_annotation(
     Ok(expr)
 }
 
+/// Track ASTs reloaded after an explicit clear in a one-shot check.
+///
+/// A late importer may need a method or parameter span from a file that has
+/// already been checked. Keep a small window of those trees available to all
+/// workers without retaining every one until the end of the project. Choosing
+/// victims in insertion order keeps all bookkeeping off the hit path.
+#[derive(Default)]
+pub(crate) struct Reparses {
+    recent: VecDeque<ParsedModule>,
+    consecutive_reinsertions: usize,
+    counts: FxHashMap<(File, PythonVersion), u8>,
+}
+
+impl Reparses {
+    // Allow several workers to share recent imports. If a working set keeps
+    // cycling through the window, stop evicting the repeated entries.
+    const CAPACITY: usize = 8;
+    const KEEP_AFTER: u8 = 8;
+
+    // Repeatedly scanning a large file can be expensive even when the AST is
+    // small (for example, a module with many comments). Keep its first reload.
+    const LARGE_MODULE_BYTES: usize = 512 * 1024;
+
+    fn mark_checked(&mut self, module: &ParsedModule) {
+        self.counts
+            .entry((module.file, module.python_version))
+            .or_default();
+    }
+
+    fn record(&mut self, module: &ParsedModule) -> Option<ParsedModule> {
+        // A one-use import may also release a tree. Leave its reload cached
+        // unless the project explicitly checked and cleared this file.
+        let count = self.counts.get_mut(&(module.file, module.python_version))?;
+        // Workers can observe the same miss concurrently. Count every parse
+        // toward promotion but keep at most one entry per module.
+        *count = count.saturating_add(1);
+        if *count >= Self::KEEP_AFTER {
+            self.recent.retain(|entry| entry != module);
+            return None;
+        }
+        if self.recent.contains(module) {
+            return None;
+        }
+
+        // A working set just larger than the window can miss on every
+        // access. If a whole window of arrivals consists of repeat misses,
+        // keep them cached until a new module enters the window.
+        if *count == 1 {
+            self.consecutive_reinsertions = 0;
+        } else {
+            self.consecutive_reinsertions = self.consecutive_reinsertions.saturating_add(1);
+            if self.consecutive_reinsertions >= Self::CAPACITY {
+                return None;
+            }
+        }
+
+        let evicted = if self.recent.len() == Self::CAPACITY {
+            self.recent.pop_front()
+        } else {
+            None
+        };
+        self.recent.push_back(module.clone());
+        evicted
+    }
+}
+
 /// A wrapper around a parsed module.
 ///
 /// This type manages instances of the module AST. A particular instance of the AST
@@ -136,25 +204,7 @@ impl ParsedModule {
     /// Note that holding on to the reference will prevent garbage collection
     /// of the AST. This method will reparse the module if it has been collected.
     pub fn load(&self, db: &dyn Db) -> ParsedModuleRef {
-        let parsed = match self.inner.load_full() {
-            Some(parsed) => parsed,
-            None => {
-                // Re-parse the file.
-                let parsed = indexed::IndexedModule::new(parsed_module_impl(
-                    db,
-                    self.file,
-                    self.python_version,
-                ));
-                tracing::debug!(
-                    "File `{}` was reparsed after being collected in the current Salsa revision",
-                    self.file.path(db)
-                );
-
-                self.inner.store(Some(parsed.clone()));
-                parsed
-            }
-        };
-
+        let parsed = self.inner.load_full().unwrap_or_else(|| self.reparse(db));
         ParsedModuleRef {
             indexed: parsed,
             #[cfg(debug_assertions)]
@@ -162,6 +212,55 @@ impl ParsedModule {
             #[cfg(debug_assertions)]
             python_version: self.python_version,
         }
+    }
+
+    fn reparse(&self, db: &dyn Db) -> Arc<indexed::IndexedModule> {
+        let parse = || {
+            // Re-parse the file.
+            let parsed =
+                indexed::IndexedModule::new(parsed_module_impl(db, self.file, self.python_version));
+            tracing::debug!(
+                "File `{}` was reparsed after being collected in the current Salsa revision",
+                self.file.path(db)
+            );
+
+            if !ruff_python_parser::STACK_GROWTH_ENABLED || !db.files().is_frozen() {
+                self.inner.store(Some(parsed.clone()));
+                return parsed;
+            }
+
+            // Serialize publication with eviction, but parse outside the lock.
+            // A racing worker can have published the same tree in the meantime.
+            let mut cache = db.files().reparses();
+            let shared = self.inner.load_full().unwrap_or_else(|| {
+                self.inner.store(Some(parsed.clone()));
+                parsed.clone()
+            });
+            if usize::from(shared.parsed.syntax().range.end()) < Reparses::LARGE_MODULE_BYTES
+                && let Some(victim) = cache.record(self)
+                && let Some(tree) = victim.inner.swap(None)
+            {
+                // After detaching the tree, no new reader can acquire it. If
+                // a reader already has a reference, let the cache keep it.
+                // Otherwise that reader could perform the final recursive
+                // drop without enough stack space.
+                if Arc::strong_count(&tree) > 1 {
+                    victim.inner.store(Some(tree));
+                } else {
+                    drop(cache);
+                    drop(tree);
+                }
+            }
+            shared
+        };
+
+        // An importer can request syntax near the bottom of a deep query
+        // stack. Give parsing, recursive AST indexing and the drop of any
+        // evicted tree the same stack space as the original file check.
+        if ruff_python_parser::STACK_GROWTH_ENABLED && db.files().is_frozen() {
+            return ruff_python_parser::with_parser_stack(crate::STACK_SIZE, parse);
+        }
+        parse()
     }
 
     /// Loads the parsed module and simultaneously notes whether the underlying
@@ -179,6 +278,17 @@ impl ParsedModule {
             module: self.load(db),
             clear_on_drop: (!db.system().is_file_open(self.file.path(db))).then(|| self.clone()),
         }
+    }
+
+    /// Release the syntax tree after checking this module in the project.
+    // Keep the cache lock and map insertion out of the project checker's
+    // stack frame. Type inference can need the full stack before this call.
+    #[inline(never)]
+    pub fn clear_checked(&self, db: &dyn Db) {
+        if ruff_python_parser::STACK_GROWTH_ENABLED && db.files().is_frozen() {
+            db.files().reparses().mark_checked(self);
+        }
+        self.clear();
     }
 
     /// Clear the parsed module, dropping the AST once all references to it are dropped.
@@ -1019,6 +1129,231 @@ mod tests {
 
         assert!(parsed.has_valid_syntax());
 
+        Ok(())
+    }
+
+    #[test]
+    fn reparse_from_a_deep_import() -> crate::system::Result<()> {
+        use crate::Db as _;
+
+        if !ruff_python_parser::STACK_GROWTH_ENABLED {
+            return Ok(());
+        }
+
+        ruff_python_parser::with_parser_stack(crate::STACK_SIZE, || {
+            let mut db = TestDb::new();
+            let body = format!("def f():\n    return 1{}\n", "+1".repeat(3000));
+            db.write_file("deep.py", body)?;
+            db.files().freeze();
+            let file = system_path_to_file(&db, "deep.py").unwrap();
+            let key = PythonFile::new(&db, file, PythonVersion::PY311);
+            let module = parsed_module(&db, key);
+            let nodes = module.load(&db).node_count();
+            module.clear_checked(&db);
+            ruff_python_parser::with_parser_stack(256 * 1024, || {
+                assert_eq!(module.load(&db).node_count(), nodes);
+            });
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn reloaded_tree_with_an_active_reader_stays_cached() -> crate::system::Result<()> {
+        use super::Reparses;
+        use crate::Db as _;
+        use std::sync::Arc;
+
+        if !ruff_python_parser::STACK_GROWTH_ENABLED {
+            return Ok(());
+        }
+
+        let mut db = TestDb::new();
+        for i in 0..=Reparses::CAPACITY {
+            db.write_file(format!("file{i}.py"), "x = 1")?;
+        }
+        db.files().freeze();
+
+        let reload = |i| {
+            let file = system_path_to_file(&db, format!("file{i}.py")).unwrap();
+            let key = PythonFile::new(&db, file, PythonVersion::PY311);
+            let module = parsed_module(&db, key);
+            module.clear_checked(&db);
+            (module, module.load(&db))
+        };
+        let (first, reader) = reload(0);
+        for i in 1..=Reparses::CAPACITY {
+            reload(i);
+        }
+        assert!(Arc::ptr_eq(&reader.indexed, &first.load(&db).indexed));
+        Ok(())
+    }
+
+    #[test]
+    fn retain_hot_reparses_in_frozen_checks() -> crate::system::Result<()> {
+        use super::Reparses;
+        use crate::Db as _;
+
+        if !ruff_python_parser::STACK_GROWTH_ENABLED {
+            return Ok(());
+        }
+
+        let mut db = TestDb::new();
+        for i in 0..=Reparses::CAPACITY {
+            db.write_file(format!("file{i}.py"), "x = 1")?;
+        }
+        db.files().freeze();
+
+        let modules: Vec<_> = (0..=Reparses::CAPACITY)
+            .map(|i| {
+                let file = system_path_to_file(&db, format!("file{i}.py")).unwrap();
+                let file = PythonFile::new(&db, file, PythonVersion::latest_ty());
+                parsed_module(&db, file)
+            })
+            .collect();
+        let first = modules[0];
+        for module in &modules {
+            assert!(module.load(&db).has_valid_syntax());
+        }
+        // Initial parses never enter the reparse window.
+        assert!(first.inner.load().is_some());
+        // An import may drop a dependency tree without checking its file.
+        // Leave that dependency's first reload available to later importers.
+        for module in &modules {
+            module.clear();
+            module.load(&db);
+        }
+        assert!(first.inner.load().is_some());
+
+        for module in &modules {
+            module.clear_checked(&db);
+        }
+
+        assert!(first.load(&db).has_valid_syntax());
+        // A concurrent reparse of the same module must not occupy a second slot.
+        assert!(db.files().reparses().record(first).is_none());
+        for module in &modules[1..Reparses::CAPACITY] {
+            module.load(&db);
+        }
+        assert!(first.inner.load().is_some());
+        modules[Reparses::CAPACITY].load(&db);
+        assert!(first.inner.load().is_none());
+
+        for _ in 1..Reparses::KEEP_AFTER {
+            for module in &modules {
+                module.load(&db);
+            }
+        }
+        assert!(first.inner.load().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn keep_large_reloads_even_for_small_trees() -> crate::system::Result<()> {
+        use super::Reparses;
+        use crate::Db as _;
+
+        if !ruff_python_parser::STACK_GROWTH_ENABLED {
+            return Ok(());
+        }
+
+        let mut db = TestDb::new();
+        let prefix = "x = 1\n#";
+        for i in 0..=Reparses::CAPACITY + 1 {
+            let len = match i {
+                0 => Reparses::LARGE_MODULE_BYTES,
+                1 => Reparses::LARGE_MODULE_BYTES - 1,
+                _ => prefix.len(),
+            };
+            let text = format!("{prefix}{}", "a".repeat(len - prefix.len()));
+            db.write_file(format!("file{i}.py"), text)?;
+        }
+        db.files().freeze();
+
+        let reload = |i| {
+            let file = system_path_to_file(&db, format!("file{i}.py")).unwrap();
+            let key = PythonFile::new(&db, file, PythonVersion::PY311);
+            let module = parsed_module(&db, key);
+            module.clear_checked(&db);
+            assert!(module.load(&db).has_valid_syntax());
+            module
+        };
+        let large = reload(0);
+        let small = reload(1);
+        for i in 2..=Reparses::CAPACITY + 1 {
+            reload(i);
+        }
+        assert!(large.inner.load().is_some());
+        assert!(small.inner.load().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn rotating_imports_stop_displacing_each_other() -> crate::system::Result<()> {
+        use super::Reparses;
+        use crate::Db as _;
+
+        if !ruff_python_parser::STACK_GROWTH_ENABLED {
+            return Ok(());
+        }
+
+        let mut db = TestDb::new();
+        let width = 4 * Reparses::CAPACITY;
+        for i in 0..=width {
+            db.write_file(format!("file{i}.py"), "x = 1")?;
+        }
+        db.files().freeze();
+        let modules: Vec<_> = (0..=width)
+            .map(|i| {
+                let file = system_path_to_file(&db, format!("file{i}.py")).unwrap();
+                let key = PythonFile::new(&db, file, PythonVersion::PY311);
+                let module = parsed_module(&db, key);
+                module.clear_checked(&db);
+                module
+            })
+            .collect();
+
+        for _ in 0..2 {
+            for module in &modules[..width] {
+                assert!(module.load(&db).has_valid_syntax());
+            }
+        }
+        assert!(
+            modules[..width]
+                .iter()
+                .all(|module| module.inner.load().is_some())
+        );
+
+        // A new module should still displace an older tree.
+        modules[width].load(&db);
+        assert!(
+            modules[..width]
+                .iter()
+                .any(|module| module.inner.load().is_none())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mutable_reparses_still_track_source_edits() -> crate::system::Result<()> {
+        use super::Reparses;
+
+        let mut db = TestDb::new();
+        for i in 0..=Reparses::CAPACITY {
+            db.write_file(format!("file{i}.py"), "x = 1")?;
+        }
+        let version = PythonVersion::latest_ty();
+        let first = system_path_to_file(&db, "file0.py").unwrap();
+        for i in 0..=Reparses::CAPACITY {
+            let file = system_path_to_file(&db, format!("file{i}.py")).unwrap();
+            let module = parsed_module(&db, PythonFile::new(&db, file, version));
+            module.clear();
+            assert!(module.load(&db).has_valid_syntax());
+        }
+        let module = parsed_module(&db, PythonFile::new(&db, first, version));
+        assert!(module.inner.load().is_some());
+        db.write_file("file0.py", "broken =")?;
+        let edited = parsed_module(&db, PythonFile::new(&db, first, version));
+        assert!(!edited.load(&db).has_valid_syntax());
         Ok(())
     }
 

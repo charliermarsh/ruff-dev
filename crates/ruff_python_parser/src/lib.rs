@@ -87,6 +87,23 @@ mod token_set;
 mod token_source;
 pub mod typing;
 
+/// Whether callers can request a fresh stack for parsing.
+pub const STACK_GROWTH_ENABLED: bool = cfg!(feature = "stacker");
+
+/// Run parsing and recursive processing of the resulting tree on a fresh
+/// stack of `size` bytes if stack growth is enabled.
+pub fn with_parser_stack<T>(size: usize, parse: impl FnOnce() -> T) -> T {
+    #[cfg(feature = "stacker")]
+    {
+        stacker::grow(size, parse)
+    }
+    #[cfg(not(feature = "stacker"))]
+    {
+        let _ = size;
+        parse()
+    }
+}
+
 /// Parse a full Python module usually consisting of multiple lines.
 ///
 /// This is a convenience function that can be used to parse a full Python program without having to

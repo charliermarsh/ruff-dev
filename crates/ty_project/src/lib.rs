@@ -576,7 +576,7 @@ impl Project {
                             // Drop the AST now that we are done checking this file. It is not currently open,
                             // so it is unlikely to be accessed again soon. If any queries need to access the AST
                             // from across files, it will be re-parsed.
-                            parsed.clear();
+                            parsed.clear_checked(db);
                         }
                     }
                     Err(io_error) => {

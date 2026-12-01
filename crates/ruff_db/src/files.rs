@@ -68,6 +68,9 @@ struct FilesInner {
     /// Whether inputs on newly created files should be frozen.
     frozen: AtomicBool,
 
+    /// Shared across worker snapshots for the same database.
+    reparses: std::sync::Mutex<crate::parsed::Reparses>,
+
     /// Lookup table that maps [`SystemPathBuf`]s to salsa interned [`File`] instances.
     ///
     /// The map also stores entries for files that don't exist on the file system. This is necessary
@@ -96,6 +99,10 @@ impl Files {
     /// Whether inputs on newly discovered files are frozen.
     pub fn is_frozen(&self) -> bool {
         self.inner.frozen.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn reparses(&self) -> std::sync::MutexGuard<'_, crate::parsed::Reparses> {
+        self.inner.reparses.lock().unwrap()
     }
 
     fn input_durability(&self, default: Durability) -> Durability {
