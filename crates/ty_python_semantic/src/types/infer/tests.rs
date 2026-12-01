@@ -744,7 +744,7 @@ fn comparison_truthiness_widens_across_sparse_cycle_results() -> anyhow::Result<
     let inference = |ty, truthiness: Option<Truthiness>| {
         (
             ExpressionInference {
-                expressions: [(expression, ty)].into_iter().collect(),
+                expressions: FrozenExpressions::from_sorted(vec![(expression, ty)]),
                 extra: truthiness.map(|truthiness| {
                     Box::new(ExpressionInferenceExtra {
                         comparison_truthiness: [(expression, truthiness)].into_iter().collect(),
@@ -755,7 +755,7 @@ fn comparison_truthiness_widens_across_sparse_cycle_results() -> anyhow::Result<
                 scope,
             },
             StatementInferenceInner {
-                expressions: [(expression, ty)].into_iter().collect(),
+                expressions: FrozenExpressions::from_sorted(vec![(expression, ty)]),
                 bindings: Box::default(),
                 declarations: Box::default(),
                 extra: truthiness.map(|truthiness| {
@@ -768,7 +768,7 @@ fn comparison_truthiness_widens_across_sparse_cycle_results() -> anyhow::Result<
                 scope,
             },
             DefinitionInference {
-                expressions: [(expression, ty)].into_iter().collect(),
+                expressions: FrozenExpressions::from_sorted(vec![(expression, ty)]),
                 types: DefinitionTypes::Empty,
                 extra: truthiness.map(|truthiness| {
                     Box::new(DefinitionInferenceExtra::Other(Box::new(
@@ -1392,6 +1392,33 @@ fn editing_a_deletion_in_a_loop_updates_boundness() -> anyhow::Result<()> {
     assert_file_diagnostics(&db, path, &["Name `value` used when not defined"]);
     db.write_file(path, binding)?;
     assert_file_diagnostics(&db, path, &[]);
+    Ok(())
+}
+
+#[test]
+fn frozen_expression_types_follow_imported_literals() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    let path = "/src/main.py";
+    db.write_file(path, "from dep import f\nresult = (f(), f())\n")?;
+    for n in [1_i64, i64::MAX, 2, 1] {
+        db.write_file(
+            "/src/dep.py",
+            format!("from typing import Literal\ndef f() -> Literal[{n}]: return {n}"),
+        )?;
+        assert_file_diagnostics(&db, path, &[]);
+        let file = program_file(&db, system_path_to_file(&db, path)?);
+        let module = parsed_module(&db, file.python_file(&db)).load(&db);
+        let ast::Stmt::Assign(assign) = &module.syntax().body[1] else {
+            anyhow::bail!("expected an assignment");
+        };
+        let ast::Expr::Tuple(tuple) = assign.value.as_ref() else {
+            anyhow::bail!("expected a tuple");
+        };
+        let scope = infer_scope_types(&db, global_scope(&db, file), TypeContext::default());
+        for call in &tuple.elts {
+            assert_eq!(scope.expression_type(call).as_int_literal(), Some(n));
+        }
+    }
     Ok(())
 }
 

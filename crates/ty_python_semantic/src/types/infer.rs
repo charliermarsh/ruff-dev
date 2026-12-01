@@ -51,7 +51,7 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::FxHashMap;
 use salsa;
 use salsa::plumbing::AsId;
-pub(super) use ty_python_core::frozen::{FrozenMap, FrozenSet, FrozenValueMap};
+pub(super) use ty_python_core::frozen::{FrozenMap, FrozenSet};
 
 use crate::types::context::InferContextResult;
 use crate::types::diagnostic::TypeCheckDiagnostics;
@@ -72,7 +72,10 @@ use ty_python_core::statement::StatementInner;
 use ty_python_core::unpack::Unpack;
 use ty_python_core::{ExpressionNodeKey, SemanticIndex, Statement, Truthiness, semantic_index};
 
+use frozen_expressions::FrozenExpressions;
+
 mod builder;
+mod frozen_expressions;
 mod legacy_type_alias;
 pub(super) use legacy_type_alias::legacy_type_alias_parameters;
 mod comparisons;
@@ -279,8 +282,9 @@ pub(crate) fn infer_definition_types<'db>(
     .entered();
 
     let env = ProgramEnvironment::from_file(program_file);
-    TypeInferenceBuilder::for_definition(db, &env, definition, &module)
-        .finish_definition(definition)
+    TypeInferenceBuilder::infer_definition_region(definition, || {
+        TypeInferenceBuilder::for_definition(db, &env, definition, &module)
+    })
 }
 
 /// Returns `true` if the definition refers to a dictionary-key binding that should be discarded.
@@ -440,16 +444,17 @@ pub(crate) fn infer_deferred_types<'db>(
 
     let env = ProgramEnvironment::from_file(program_file);
 
-    TypeInferenceBuilder::new(
-        db,
-        &env,
-        InferenceRegion::Deferred(definition),
-        python_file.file(db),
-        program_file,
-        index,
-        &module,
-    )
-    .finish_definition(definition)
+    TypeInferenceBuilder::infer_definition_region(definition, || {
+        TypeInferenceBuilder::new(
+            db,
+            &env,
+            InferenceRegion::Deferred(definition),
+            python_file.file(db),
+            program_file,
+            index,
+            &module,
+        )
+    })
 }
 
 /// Infer a function's parameter defaults without retaining its annotation types.
@@ -477,16 +482,17 @@ pub(crate) fn infer_function_default_types<'db>(
     let index = semantic_index(db, program_file);
     let env = ProgramEnvironment::from_file(program_file);
 
-    TypeInferenceBuilder::new(
-        db,
-        &env,
-        InferenceRegion::FunctionDefaults(definition),
-        python_file.file(db),
-        program_file,
-        index,
-        &module,
-    )
-    .finish_definition(definition)
+    TypeInferenceBuilder::infer_definition_region(definition, || {
+        TypeInferenceBuilder::new(
+            db,
+            &env,
+            InferenceRegion::FunctionDefaults(definition),
+            python_file.file(db),
+            program_file,
+            index,
+            &module,
+        )
+    })
 }
 
 /// Infer all types for a [`ScopeId`], including all definitions and expressions in that scope.
@@ -1021,7 +1027,7 @@ impl<'db> InferenceRegion<'db> {
 #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct ScopeInference<'db> {
     /// The types of every expression in this region.
-    expressions: FrozenValueMap<ExpressionNodeKey, Type<'db>>,
+    expressions: FrozenExpressions<'db>,
 
     /// The extra data that is only present for few inference regions.
     extra: Option<Box<ScopeInferenceExtra<'db>>>,
@@ -1078,7 +1084,7 @@ impl<'db> ScopeInference<'db> {
                 return_type: Some(cycle_recovery),
                 ..ScopeInferenceExtra::default()
             })),
-            expressions: FrozenValueMap::default(),
+            expressions: FrozenExpressions::default(),
         }
     }
 
@@ -1149,8 +1155,7 @@ impl<'db> ScopeInference<'db> {
         expression: impl Into<ExpressionNodeKey>,
     ) -> Option<Type<'db>> {
         self.expressions
-            .get(&expression.into())
-            .copied()
+            .get(expression.into())
             .or_else(|| self.fallback_type())
     }
 
@@ -1223,7 +1228,7 @@ impl<'db> InferredDeclaration<'db> {
 #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct DefinitionInference<'db> {
     /// The types of every expression in this region.
-    expressions: FrozenMap<ExpressionNodeKey, Type<'db>>,
+    expressions: FrozenExpressions<'db>,
 
     /// The scope this region is part of.
     #[cfg(debug_assertions)]
@@ -1676,7 +1681,7 @@ impl<'db> DefinitionInference<'db> {
         }
 
         Self {
-            expressions: FrozenMap::default(),
+            expressions: FrozenExpressions::default(),
             types,
             #[cfg(debug_assertions)]
             scope: definition.scope(db),
@@ -1701,10 +1706,10 @@ impl<'db> DefinitionInference<'db> {
             self.widen_comparison_truthiness(db, &env, previous_inference);
         }
 
-        for (expr, ty) in &mut self.expressions {
-            let previous_ty = previous_inference.expression_type(*expr);
-            *ty = ty.cycle_normalized(db, &env, previous_ty, cycle);
-        }
+        self.expressions.map_values(|expr, ty| {
+            let previous_ty = previous_inference.expression_type(expr);
+            ty.cycle_normalized(db, &env, previous_ty, cycle)
+        });
         self.types = std::mem::take(&mut self.types).cycle_normalized(
             db,
             &env,
@@ -1786,8 +1791,7 @@ impl<'db> DefinitionInference<'db> {
         expression: impl Into<ExpressionNodeKey>,
     ) -> Option<Type<'db>> {
         self.expressions
-            .get(&expression.into())
-            .copied()
+            .get(expression.into())
             .or_else(|| self.fallback_type())
     }
 
@@ -1977,7 +1981,7 @@ fn widen_comparison_truthiness(
 #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct ExpressionInference<'db> {
     /// The types of every expression in this region.
-    expressions: FrozenMap<ExpressionNodeKey, Type<'db>>,
+    expressions: FrozenExpressions<'db>,
 
     extra: Option<Box<ExpressionInferenceExtra<'db>>>,
 
@@ -2057,12 +2061,15 @@ impl<'db> ExpressionInference<'db> {
                 cycle_recovery: Some(cycle_recovery),
                 ..ExpressionInferenceExtra::default()
             })),
-            expressions: FrozenMap::default(),
+            expressions: FrozenExpressions::default(),
             #[cfg(debug_assertions)]
             scope,
         }
     }
 
+    // Keep the scratch space for rebuilding frozen maps off the recursive
+    // query stack when no cycle needs to be resolved.
+    #[inline(never)]
     fn cycle_normalized(
         mut self,
         db: &'db dyn Db,
@@ -2089,10 +2096,10 @@ impl<'db> ExpressionInference<'db> {
             self.widen_comparison_truthiness(db, env, previous);
         }
 
-        for (expr, ty) in &mut self.expressions {
-            let previous_ty = previous.expression_type(*expr);
-            *ty = ty.cycle_normalized(db, env, previous_ty, cycle);
-        }
+        self.expressions.map_values(|expr, ty| {
+            let previous_ty = previous.expression_type(expr);
+            ty.cycle_normalized(db, env, previous_ty, cycle)
+        });
 
         if cycle.iteration() > crate::TAINTED_CYCLES
             && let Some(previous_extra) = previous.extra.as_deref()
@@ -2141,8 +2148,7 @@ impl<'db> ExpressionInference<'db> {
 
     fn try_expression_type(&self, expression: impl Into<ExpressionNodeKey>) -> Option<Type<'db>> {
         self.expressions
-            .get(&expression.into())
-            .copied()
+            .get(expression.into())
             .or_else(|| self.fallback_type())
     }
 
@@ -2224,7 +2230,7 @@ impl<'db> StatementInference<'db> {
 #[derive(Debug, Eq, PartialEq, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct StatementInferenceInner<'db> {
     /// The types of every expression in this region.
-    expressions: FrozenMap<ExpressionNodeKey, Type<'db>>,
+    expressions: FrozenExpressions<'db>,
 
     /// The scope this region is part of.
     #[cfg(debug_assertions)]
@@ -2289,7 +2295,7 @@ impl<'db> StatementInferenceInner<'db> {
         let _ = scope;
 
         Self {
-            expressions: FrozenMap::default(),
+            expressions: FrozenExpressions::default(),
             bindings: Box::default(),
             declarations: Box::default(),
             #[cfg(debug_assertions)]
@@ -2301,6 +2307,9 @@ impl<'db> StatementInferenceInner<'db> {
         }
     }
 
+    // Keep the scratch space for rebuilding frozen maps off the recursive
+    // query stack when no cycle needs to be resolved.
+    #[inline(never)]
     fn cycle_normalized(
         mut self,
         db: &'db dyn Db,
@@ -2312,10 +2321,10 @@ impl<'db> StatementInferenceInner<'db> {
             self.widen_comparison_truthiness(db, env, previous_inference);
         }
 
-        for (expr, ty) in &mut self.expressions {
-            let previous_ty = previous_inference.expression_type(*expr);
-            *ty = ty.cycle_normalized(db, env, previous_ty, cycle);
-        }
+        self.expressions.map_values(|expr, ty| {
+            let previous_ty = previous_inference.expression_type(expr);
+            ty.cycle_normalized(db, env, previous_ty, cycle)
+        });
         for (binding, binding_ty) in &mut self.bindings {
             if let Some((_, previous_binding)) = previous_inference
                 .bindings
@@ -2394,8 +2403,7 @@ impl<'db> StatementInferenceInner<'db> {
 
     fn try_expression_type(&self, expression: impl Into<ExpressionNodeKey>) -> Option<Type<'db>> {
         self.expressions
-            .get(&expression.into())
-            .copied()
+            .get(expression.into())
             .or_else(|| self.fallback_type())
     }
 
