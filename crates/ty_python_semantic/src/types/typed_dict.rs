@@ -38,6 +38,7 @@ use crate::types::variance::VarianceOrigin;
 use crate::{Db, ProgramEnvironment};
 use ty_python_core::Truthiness;
 use ty_python_core::definition::Definition;
+use ty_python_core::scope::ScopeId;
 
 bitflags! {
     /// Used for `TypedDict` class parameters.
@@ -268,6 +269,15 @@ impl<'db> TypedDictType<'db> {
             Self::Class(defining_class) => Some(defining_class),
             Self::Synthesized(_) => None,
         }
+    }
+
+    pub(super) fn class_body_scope(self, db: &'db dyn Db) -> Option<ScopeId<'db>> {
+        Some(
+            self.defining_class()?
+                .class_literal(db)
+                .as_static()?
+                .body_scope(db),
+        )
     }
 
     /// Returns whether this `TypedDict` is implicitly open, closed, or has explicit extra items.

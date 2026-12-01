@@ -2258,6 +2258,37 @@ def a3_from_b(b: B) -> A3:
     return b  # error: [invalid-explicit-return]
 ```
 
+## Missing first fields in wide unions
+
+A missing field can be supplied by the source's extra items. An open source can supply an optional
+read-only field of type `object`, while an optional mutable field requires compatible mutable extra
+items.
+
+```py
+from typing_extensions import TypedDict, NotRequired, ReadOnly
+from ty_extensions import static_assert
+from ty_extensions._internal import is_assignable_to, is_subtype_of
+
+class Open(TypedDict): ...
+class Extras(TypedDict, extra_items=int): ...
+
+class Mutable(TypedDict):
+    count: NotRequired[int]
+
+class Immutable(TypedDict):
+    count: NotRequired[ReadOnly[object]]
+
+class Required(TypedDict):
+    count: ReadOnly[object]
+
+Other = bytes | str | int | tuple[int] | list[int] | set[int] | range
+
+static_assert(not is_assignable_to(Open, Mutable | Other))
+static_assert(is_assignable_to(Extras, Mutable | Other))
+static_assert(is_subtype_of(Open, Immutable | Other))
+static_assert(not is_subtype_of(Extras, Required | Other))
+```
+
 ## Structural assignability supports `TypedDict`s that contain other `TypedDict`s
 
 ```py

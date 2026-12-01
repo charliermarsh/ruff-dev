@@ -958,6 +958,19 @@ where
         self.cache.borrow().get(item).cloned()
     }
 
+    /// Visit a new item after the caller has ruled out both a completed result
+    /// and any active visit with the same identity. The computation still runs
+    /// under the ordinary recursion guard, so children can revisit the item.
+    pub(super) fn visit_unseen(&self, db: &'db dyn Db, item: T, compute: impl FnOnce() -> R) -> R {
+        debug_assert!(self.completed(&item).is_none());
+        debug_assert!(!self.seen.borrow().iter().any(|active| {
+            item.is_same_active_visit(&active.item) || item.may_share_identity(db, &active.item)
+        }));
+        self.push_active_visit(&item, OnceCell::new());
+        let result = compute();
+        self.finish_visit(item, result)
+    }
+
     fn begin_visit(&self, db: &'db dyn Db, item: T) -> CycleDetectorVisit<T, R> {
         if let Some(result) = self.completed(&item) {
             return CycleDetectorVisit::Ready(result);
@@ -994,11 +1007,15 @@ where
         };
         drop(seen);
 
+        self.push_active_visit(&item, identity);
+        CycleDetectorVisit::Pending(item)
+    }
+
+    fn push_active_visit(&self, item: &T, identity: OnceCell<T::Id>) {
         self.seen.borrow_mut().push(ActiveCycleDetectorVisit {
             item: item.clone(),
             identity,
         });
-        CycleDetectorVisit::Pending(item)
     }
 
     /// Finish a [`CycleDetectorVisit::Pending`] visit and cache its result.

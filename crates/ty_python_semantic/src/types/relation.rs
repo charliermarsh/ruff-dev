@@ -5,6 +5,8 @@ use std::cell::RefCell;
 use itertools::Itertools;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use ty_python_core::scope::ScopeId;
+
 use crate::place::{DefinedPlace, Place};
 use crate::types::callable::CallableTypeKind;
 use crate::types::constraints::projection::ProjectionError;
@@ -1482,6 +1484,9 @@ type TypedDictUnionCache<'db, 'c> = FxHashMap<
 /// Results shared within a relation check.
 pub(crate) struct HasRelationToVisitor<'db, 'c> {
     pairs: TypePairVisitor<'db, 'c>,
+    /// Class bodies of active `TypedDict` sources paired with other `TypedDict`s.
+    /// Specializations of one class share a body, even through decorators.
+    active_sources: RefCell<FxHashSet<ScopeId<'db>>>,
     /// Recursive schemas often compare a source against the same union many times.
     /// Keep the last reusable union per source and mode to bound memory when targets vary.
     typed_dict_unions: RefCell<TypedDictUnionCache<'db, 'c>>,
@@ -1526,6 +1531,7 @@ impl<'db, 'c> HasRelationToVisitor<'db, 'c> {
     pub(crate) fn default(constraints: &'c ConstraintSetBuilder<'db>) -> Self {
         Self {
             pairs: TypePairVisitor::new(ConstraintSet::always(constraints)),
+            active_sources: RefCell::default(),
             typed_dict_unions: RefCell::default(),
         }
     }
@@ -2050,37 +2056,14 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             }
         };
 
-        // Reuse the union result only if every arm we visit already has a completed
-        // TypedDict comparison. Repeating the traversal would then combine the same
-        // constraints in the same order. On the first miss, fall back to ordinary
-        // checking for the rest of the union, since a recursive arm can be provisional.
         let context_tree = self.report_context();
-        let mut cache_source = source.as_typed_dict().filter(|_| context_tree.is_none());
-
         let mut elements_context = vec![];
-        let result = elements
-            .iter()
-            .when_any(db, self.constraints, |&element| {
-                // Union membership already handled reflexivity. With context collection
-                // disabled, the pair guard accepts every completed TypedDict result.
-                if cache_source.is_some()
-                    && element.is_typed_dict()
-                    && let Some(result) = self.relation_visitor.pairs.completed(&(
-                        source,
-                        element,
-                        self.relation,
-                        self.typevar_evaluation,
-                        self.inferable,
-                    ))
-                {
-                    // Save the slot for a union that needs more than one pair lookup.
-                    if result.is_trivially_always_satisfied() && element == elements[0] {
-                        cache_source = None;
-                    }
-                    return result;
-                }
-                cache_source = None;
-
+        let (arms, cache_source) = if let Some(dict) = source.as_typed_dict()
+            && context_tree.is_none()
+        {
+            self.check_typed_dict_union_arms(db, dict, elements)
+        } else {
+            let result = elements.iter().when_any(db, self.constraints, |&element| {
                 let result = self.check_type_pair(db, source, element);
                 if let Some(context_tree) = context_tree {
                     let context = context_tree.take();
@@ -2089,7 +2072,10 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                     }
                 }
                 result
-            })
+            });
+            (result, None)
+        };
+        let result = arms
             .or(db, self.constraints, check_expanded_source)
             .or(db, self.constraints, || {
                 let has_exclusions = |element: Type<'db>| {
@@ -2158,6 +2144,150 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         }
 
         result
+    }
+
+    /// Index the source while the recursive field comparison is active. Only
+    /// the outermost comparison of a class removes its entry. Nested comparisons
+    /// may use different targets or specializations of the same class.
+    fn check_active_typed_dict_pair(
+        &self,
+        db: &'db dyn Db,
+        source: TypedDictType<'db>,
+        target: TypedDictType<'db>,
+    ) -> ConstraintSet<'db, 'c> {
+        let active = &self.relation_visitor.active_sources;
+        let inserted = source
+            .class_body_scope(db)
+            .filter(|scope| active.borrow_mut().insert(*scope));
+        let result = self.check_typeddict_pair(db, source, target);
+        if let Some(scope) = inserted {
+            active.borrow_mut().remove(&scope);
+        }
+        result
+    }
+
+    /// Compare a `TypedDict` to union arms without collecting error context.
+    /// Also return the source if we can cache the entire union comparison.
+    fn check_typed_dict_union_arms(
+        &self,
+        db: &'db dyn Db,
+        dict: TypedDictType<'db>,
+        elements: &[Type<'db>],
+    ) -> (ConstraintSet<'db, 'c>, Option<TypedDictType<'db>>) {
+        let source = Type::TypedDict(dict);
+        // Reuse the union result only if every visited arm has a completed
+        // TypedDict comparison or fails before comparing any field types.
+        // Repeating the traversal then combines the same constraints in the
+        // same order. On the first ordinary comparison, stop caching the union
+        // since a recursive arm can be provisional.
+        let mut cache_source = Some(dict);
+        let mut source_ancestors = None;
+        let mut source_items = None;
+        let mut source_openness = None;
+
+        // A pair can only share an identity with another TypedDict pair
+        // whose source has the same body scope. The set is restored after
+        // each arm. Keep the ordinary guard for sources without a class body.
+        let source_active = std::cell::LazyCell::new(|| {
+            dict.class_body_scope(db).is_none_or(|scope| {
+                self.relation_visitor
+                    .active_sources
+                    .borrow()
+                    .contains(&scope)
+            })
+        });
+
+        let mut missing_first_field = |arm: TypedDictType<'db>| {
+            let TypedDictType::Class(ClassType::NonGeneric(ClassLiteral::Static(from))) = dict
+            else {
+                return false;
+            };
+            let TypedDictType::Class(to @ ClassType::NonGeneric(_)) = arm else {
+                return false;
+            };
+
+            // As in check_class_pair, for a distinct non-generic target
+            // the only possible nominal match is an exact ancestor.
+            // Under subtyping, unknown bases only match object.
+            if source_ancestors
+                .get_or_insert_with(|| {
+                    from.try_mro_ancestors(db, None)
+                        .unwrap_or_else(|err| err.fallback_ancestors())
+                })
+                .contains(&ClassBase::Class(to))
+            {
+                return false;
+            }
+
+            // Only inspect the first field. Comparisons before a later
+            // mismatch can populate the recursion guard for other arms.
+            let items = source_items.get_or_insert_with(|| dict.items(db));
+            let Some((name, field)) = arm.items(db).first_key_value() else {
+                return false;
+            };
+            if items.contains_key(name.as_str()) {
+                return false;
+            }
+
+            // A class's policy can trigger recursive inference through its
+            // `closed` or `extra_items` expression. Read both policies in
+            // check_typeddict_pair order even for a missing required field.
+            let openness = source_openness.get_or_insert_with(|| dict.openness(db));
+            arm.openness(db);
+            field.is_required()
+                || (!field.is_read_only() && openness.explicit_extra_items().is_none())
+        };
+
+        let result = elements.iter().when_any(db, self.constraints, |&element| {
+            if let Type::TypedDict(arm) = element {
+                // With context collection disabled, the pair guard accepts all
+                // completed results, even after the union stopped being cacheable.
+                let pair = (
+                    source,
+                    element,
+                    self.relation,
+                    self.typevar_evaluation,
+                    self.inferable,
+                );
+                if let Some(result) = self.relation_visitor.pairs.completed(&pair) {
+                    // Save the slot for a union that needs more than one pair lookup.
+                    if result.is_trivially_always_satisfied() && element == elements[0] {
+                        cache_source = None;
+                    }
+                    return result;
+                }
+
+                // A TypedDict need not be a subtype of itself. An equal arm
+                // can still reuse a completed result above, but on a miss
+                // we must preserve the normal reflexivity check.
+                if source == element {
+                    cache_source = None;
+                    return self.check_type_pair(db, source, element);
+                }
+
+                // No active visit can match, even through a changing specialization.
+                if !*source_active {
+                    return self.relation_visitor.pairs.visit_unseen(db, pair, || {
+                        if missing_first_field(arm) {
+                            return self.never();
+                        }
+                        cache_source = None;
+                        self.check_active_typed_dict_pair(db, dict, arm)
+                    });
+                }
+
+                // A distinct TypedDict pair always goes through the pair guard.
+                // Keep the general type dispatch off the stack during recursion.
+                cache_source = None;
+                return self.with_recursion_guard(db, source, element, || {
+                    self.check_active_typed_dict_pair(db, dict, arm)
+                });
+            }
+            cache_source = None;
+
+            self.check_type_pair(db, source, element)
+        });
+        (result, cache_source)
     }
 
     fn check_target_intersection(
@@ -3452,7 +3582,7 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
 
             (Type::TypedDict(source_td), Type::TypedDict(target_td)) => {
                 self.with_recursion_guard(db, source, target, || {
-                    self.check_typeddict_pair(db, source_td, target_td)
+                    self.check_active_typed_dict_pair(db, source_td, target_td)
                 })
             }
 

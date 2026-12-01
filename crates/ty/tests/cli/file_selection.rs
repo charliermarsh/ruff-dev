@@ -1470,3 +1470,66 @@ print(regular_undefined)  # error: unresolved-reference
 
     Ok(())
 }
+
+/// Reading the closed policy can lead to recursive return type inference.
+/// Reaching the second arm of a union must keep the downstream diagnostic.
+#[test]
+fn typed_dict_union_with_a_recursive_policy() -> anyhow::Result<()> {
+    for (source, target) in [(", closed=flag", ""), ("", ", closed=flag")] {
+        let dep = format!(
+            r#"from __future__ import annotations
+from typing_extensions import TypedDict
+from defs import left
+
+class Flag:
+    def __bool__(self) -> type(left()): ...
+flag = Flag()
+
+class Winner(TypedDict):
+    a: int
+class A(Winner{source}):
+    pass
+class B(TypedDict{target}):
+    b: int
+"#,
+        );
+        let case = CliTest::with_files([
+            ("dep.py", dep.as_str()),
+            (
+                "defs.py",
+                r#"from __future__ import annotations
+def left() -> Y: return 0
+def right() -> Y: return 0
+Y = type(right())
+"#,
+            ),
+            (
+                "main.py",
+                r#"from dep import A, B, Winner
+from defs import right
+
+def f(y: B | Winner) -> None: ...
+
+def check(x: A) -> None:
+    f(x)
+    right()
+    value: int = "bad"
+"#,
+            ),
+        ])?;
+
+        insta::allow_duplicates! {
+            assert_cmd_snapshot!(case.command().args(["--python-version", "3.12", "--output-format", "concise", "main.py"]), @r#"
+            success: false
+            exit_code: 1
+            ----- stdout -----
+            main.py:9:18: error[invalid-assignment] Object of type `Literal["bad"]` is not assignable to `int`
+            Found 1 diagnostic
+
+            ----- stderr -----
+            "#);
+        }
+    }
+
+    Ok(())
+}
