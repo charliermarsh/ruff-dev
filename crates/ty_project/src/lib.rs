@@ -19,7 +19,7 @@ use ruff_db::diagnostic::{
     Annotation, Diagnostic, DiagnosticId, Severity, Span, SubDiagnostic, SubDiagnosticSeverity,
 };
 use ruff_db::files::{File, system_path_to_directory, system_path_to_file};
-use ruff_db::parsed::parsed_module;
+use ruff_db::parsed::{ParsedModule, parsed_module};
 use ruff_db::system::{SystemPath, SystemPathBuf, deduplicate_nested_paths};
 use rustc_hash::FxHashSet;
 use salsa::{Database, Durability, Setter};
@@ -28,7 +28,8 @@ use std::backtrace::BacktraceStatus;
 use std::collections::{BTreeSet, hash_set};
 use std::iter::FusedIterator;
 use std::panic::{AssertUnwindSafe, UnwindSafe};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use ty_python_core::ProgramFile;
 use ty_python_core::program::{FallibleStrategy, Program, ProgramSettings, PythonEnvironmentError};
 pub use ty_python_semantic::Db as SemanticDb;
@@ -536,6 +537,9 @@ impl Project {
         let reporter: &dyn ProgressReporter = reporter;
         let open_files = self.open_files(db);
         let check_start = ruff_db::Instant::now();
+        // Reparse and drop stack guards are only enabled on native targets.
+        let clock = (cfg!(not(target_arch = "wasm32")) && files.use_size_ordered_queue(db))
+            .then(|| ReloadClock::new(files.len()));
 
         files
             .parallel_checks(db)
@@ -577,6 +581,9 @@ impl Project {
                             // so it is unlikely to be accessed again soon. If any queries need to access the AST
                             // from across files, it will be re-parsed.
                             parsed.clear();
+                            if let Some(clock) = &clock {
+                                clock.record(parsed);
+                            }
                         }
                     }
                     Err(io_error) => {
@@ -1057,6 +1064,47 @@ pub(crate) fn check_file_impl(
     }
 }
 
+/// In a parallel one-shot check, the largest files are scheduled first. Later checks
+/// may reload their syntax. Revisit earlier cache slots in small batches so a reloaded
+/// tree does not have to stay resident for the rest of the project.
+///
+/// Space visits one sixth of a project apart. Each tree can be visited at most five
+/// times, and retaining recently read trees limits each slot to two extra evictions.
+struct ReloadClock {
+    completed: AtomicUsize,
+    slots: Box<[OnceLock<ParsedModule>]>,
+    interval: usize,
+}
+
+impl ReloadClock {
+    fn new(total: usize) -> Self {
+        let interval = total.div_ceil(6).max(1);
+        Self {
+            completed: AtomicUsize::new(0),
+            slots: (0..total.saturating_sub(2 * interval))
+                .map(|_| OnceLock::new())
+                .collect(),
+            interval,
+        }
+    }
+
+    fn record(&self, module: &ParsedModule) {
+        // The counter only assigns positions. OnceLock publishes the slot handle,
+        // and a slow worker's slot can safely be skipped.
+        let index = self.completed.fetch_add(1, Ordering::Relaxed);
+        if let Some(slot) = self.slots.get(index) {
+            slot.get_or_init(|| module.clone());
+        }
+        let mut earlier = index;
+        while let Some(position) = earlier.checked_sub(self.interval) {
+            if let Some(module) = self.slots.get(position).and_then(OnceLock::get) {
+                module.age();
+            }
+            earlier = position;
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ProjectFiles<'a> {
     OpenFiles(&'a FxHashSet<File>),
@@ -1239,6 +1287,34 @@ mod tests {
     use ty_python_core::semantic_index;
     use ty_python_semantic::Db as _;
     use ty_python_semantic::types::check_types;
+
+    #[test]
+    fn eviction_clock_gives_reloaded_trees_a_second_chance() -> anyhow::Result<()> {
+        let mut db = TestDb::new(ProjectMetadata::new("test", SystemPathBuf::from("/")));
+        db.write_file("early.py", "x = 1")?;
+        db.write_file("later.py", "")?;
+        let module = |file| parsed_module(&db, db.program_file(file).python_file(&db));
+        let early = module(system_path_to_file(&db, "early.py")?);
+        let later = module(system_path_to_file(&db, "later.py")?);
+        early.clear();
+        later.clear();
+
+        // The first tree is reloaded immediately after each eviction. With twelve
+        // files its slot is visited every two checks, but only evicted every four.
+        let clock = super::ReloadClock::new(12);
+        clock.record(early);
+        drop(early.load(&db));
+        let mut evicted = Vec::new();
+        for position in 1..12 {
+            clock.record(later);
+            if !early.is_loaded() {
+                evicted.push(position);
+                drop(early.load(&db));
+            }
+        }
+        assert_eq!(evicted, [4, 8]);
+        Ok(())
+    }
 
     #[test]
     fn check_file_skips_type_checking_when_file_cant_be_read() -> ruff_db::system::Result<()> {

@@ -3230,6 +3230,7 @@ dependencies = [
  "serde",
  "serde_json",
  "similar 3.2.1",
+ "stacker",
  "strip-ansi-escapes",
  "supports-hyperlinks",
  "tempfile",

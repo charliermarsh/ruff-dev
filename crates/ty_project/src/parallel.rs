@@ -58,8 +58,11 @@ pub trait ParallelIteratorExt: ParallelIterator + Sized {
         db: &ProjectDatabase,
         op: impl Fn(&ProjectDatabase, Self::Item) + Send + Sync,
     ) {
-        self.for_each_with(db.clone(), move |db, item| {
-            salsa::attach_allow_change(db, || op(db, item));
+        // Rayon keeps a copy of the job state in each recursive split. Keep
+        // the database off the stack to leave room for the file checker, even
+        // with additional state for reclaiming reloaded trees.
+        self.for_each_with(Box::new(db.clone()), move |db, item| {
+            salsa::attach_allow_change(&**db, || op(db, item));
         });
     }
 }

@@ -1,5 +1,6 @@
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -139,12 +140,20 @@ impl ParsedModule {
         let parsed = match self.inner.load_full() {
             Some(parsed) => parsed,
             None => {
-                // Re-parse the file.
-                let parsed = indexed::IndexedModule::new(parsed_module_impl(
-                    db,
-                    self.file,
-                    self.python_version,
-                ));
+                let reparse = || {
+                    indexed::IndexedModule::new(parsed_module_impl(
+                        db,
+                        self.file,
+                        self.python_version,
+                    ))
+                };
+                // A lookup through a long chain of re-exports can reload a tree much
+                // deeper on the stack than the original check. Leave room for the
+                // recursive indexing pass as well as the parser itself.
+                #[cfg(feature = "stacker")]
+                let parsed = stacker::maybe_grow(crate::STACK_SIZE / 2, crate::STACK_SIZE, reparse);
+                #[cfg(not(feature = "stacker"))]
+                let parsed = reparse();
                 tracing::debug!(
                     "File `{}` was reparsed after being collected in the current Salsa revision",
                     self.file.path(db)
@@ -154,6 +163,10 @@ impl ParsedModule {
                 parsed
             }
         };
+
+        if !parsed.recently_used.load(Ordering::Relaxed) {
+            parsed.recently_used.store(true, Ordering::Relaxed);
+        }
 
         ParsedModuleRef {
             indexed: parsed,
@@ -179,6 +192,23 @@ impl ParsedModule {
             module: self.load(db),
             clear_on_drop: (!db.system().is_file_open(self.file.path(db))).then(|| self.clone()),
         }
+    }
+
+    /// Give a reloaded tree a second chance if it was read since the previous visit.
+    pub fn age(&self) {
+        if let Some(tree) = self.inner.load_full()
+            && !tree.recently_used.swap(false, Ordering::Relaxed)
+            && Arc::strong_count(&tree) == 2
+        {
+            // Racing readers keep their own reference. Only evict the tree we inspected,
+            // even if another thread has since replaced it in the slot.
+            self.inner.compare_and_swap(&tree, None);
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn is_loaded(&self) -> bool {
+        self.inner.load().is_some()
     }
 
     /// Clear the parsed module, dropping the AST once all references to it are dropped.
@@ -280,6 +310,7 @@ impl Drop for ParsedModuleGuard {
 
 mod indexed {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use ruff_python_ast::visitor::source_order::*;
     use ruff_python_ast::*;
@@ -289,7 +320,33 @@ mod indexed {
     #[derive(Debug, get_size2::GetSize)]
     pub struct IndexedModule {
         index: IndexedNodes,
-        pub parsed: Parsed<ModModule>,
+        #[get_size(ignore)]
+        pub(super) recently_used: AtomicBool,
+        // Drop after the index, which contains raw addresses into this tree.
+        pub(super) parsed: ModuleTree,
+    }
+
+    #[derive(Debug, get_size2::GetSize)]
+    pub(super) struct ModuleTree(Option<Parsed<ModModule>>);
+
+    impl std::ops::Deref for ModuleTree {
+        type Target = Parsed<ModModule>;
+
+        fn deref(&self) -> &Self::Target {
+            self.0.as_ref().expect("module is present until drop")
+        }
+    }
+
+    #[cfg(feature = "stacker")]
+    impl Drop for ModuleTree {
+        fn drop(&mut self) {
+            // Concurrent loads of an empty slot can both parse the same module. Publishing
+            // one can leave the other reader holding the last reference to a deep AST.
+            // Its recursive drop needs the same stack space as re-indexing it.
+            stacker::maybe_grow(crate::STACK_SIZE / 2, crate::STACK_SIZE, || {
+                drop(self.0.take());
+            });
+        }
     }
 
     /// Compact storage for the address and [`RootNodeKind`] of every indexed AST node.
@@ -631,8 +688,9 @@ mod indexed {
             };
 
             let mut inner = Arc::new(IndexedModule {
-                parsed,
+                parsed: ModuleTree(Some(parsed)),
                 index: IndexedNodes::default(),
+                recently_used: AtomicBool::new(true),
             });
 
             AnyNodeRef::from(inner.parsed.syntax()).visit_source_order(&mut visitor);
@@ -1004,6 +1062,29 @@ mod tests {
     use ruff_python_ast::PythonVersion;
     use salsa::EventKind;
     use zip::CompressionMethod;
+
+    #[test]
+    fn reloaded_tree_survives_recent_reads() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        db.write_file("example.py", "x = 1")?;
+        let file = system_path_to_file(&db, "example.py").unwrap();
+        let file = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        let parsed = parsed_module(&db, file);
+        parsed.clear();
+        let reader = parsed.load(&db);
+        parsed.age();
+        parsed.age();
+        assert!(parsed.inner.load().is_some());
+        drop(reader);
+
+        drop(parsed.load(&db));
+        parsed.age();
+        assert!(parsed.inner.load().is_some());
+        parsed.age();
+        assert!(parsed.inner.load().is_none());
+        assert!(parsed.load(&db).has_valid_syntax());
+        Ok(())
+    }
 
     #[test]
     fn python_file() -> crate::system::Result<()> {
