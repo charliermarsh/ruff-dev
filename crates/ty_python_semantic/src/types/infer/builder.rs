@@ -8429,12 +8429,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         infer_elt_expression: &mut dyn FnMut(&mut Self, ArgExpr<'db, 'expr>) -> Type<'db>,
         tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
+        let mut previous_retry = None;
         self.infer_collection_with_union_context(tcx, |builder, tcx| {
             builder.infer_collection_literal_impl(
                 collection_class,
                 collection_expr,
                 elts,
                 infer_elt_expression,
+                &mut previous_retry,
                 tcx,
             )
         })
@@ -8503,6 +8505,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         collection_expr: Option<ast::ExprRef<'_>>,
         elts: &[[Option<&'expr ast::Expr>; N]],
         infer_elt_expression: &mut dyn FnMut(&mut Self, ArgExpr<'db, 'expr>) -> Type<'db>,
+        previous_retry: &mut Option<CollectionRetry<'db, N>>,
         tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
         let db = self.db();
@@ -9034,15 +9037,36 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if let Some(expected) = retry_target
             && !collection_ty.is_assignable_to(db, env, expected)
         {
-            let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
-            for (typevar, mut bounds) in elt_tys.zip(element_bounds) {
+            // Different alternatives of a union can infer the same element bounds.
+            // Once we drop the expected type, only those bounds and the tuple promotion
+            // constraints affect the result. Still infer the elements for each alternative.
+            for bounds in &mut element_bounds {
                 bounds.dedup();
-                for bound in bounds {
+            }
+            if let Some(previous) = previous_retry
+                && previous.bounds == element_bounds
+                && previous.promotion == tuple_size_promotion_constraints
+            {
+                return Some(previous.ty);
+            }
+
+            // Start with a fresh arena so the order in which the first solve interned
+            // constraints cannot influence the retry.
+            let constraints = ConstraintSetBuilder::new();
+            let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
+            for (typevar, bounds) in elt_tys.zip(&element_bounds) {
+                for &bound in bounds {
                     builder.infer(Type::TypeVar(typevar), bound).ok()?;
                 }
             }
 
-            return solve(&mut builder);
+            let ty = solve(&mut builder)?;
+            *previous_retry = Some(CollectionRetry {
+                bounds: element_bounds,
+                promotion: tuple_size_promotion_constraints,
+                ty,
+            });
+            return Some(ty);
         }
 
         Some(collection_ty)
@@ -9190,6 +9214,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         scope: ScopeId<'db>,
         tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
+        let mut previous_retry = None;
         self.infer_collection_with_union_context(tcx, |builder, narrowed_tcx| {
             let inference = infer_scope_types(builder.db(), scope, narrowed_tcx);
             builder.extend_scope(inference);
@@ -9199,6 +9224,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 Some(collection_expr),
                 &[elements],
                 &mut |_builder, (_, elt, _)| inference.expression_type(elt),
+                &mut previous_retry,
                 narrowed_tcx,
             )
         })
@@ -13458,6 +13484,13 @@ struct ChainedBooleanResult<'db> {
     /// Using `value_type` instead would model testing the returned object again, which can
     /// give a different answer when a comparison returns an object with mutable truthiness.
     preceding_truthiness: Truthiness,
+}
+
+/// The last specialization inferred without the expected type for one collection literal.
+struct CollectionRetry<'db, const N: usize> {
+    bounds: [Vec<Type<'db>>; N],
+    promotion: TupleSizePromotionConstraints<'db>,
+    ty: Type<'db>,
 }
 
 /// An expression cache shared across builders during multi-inference.
