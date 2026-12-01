@@ -96,6 +96,9 @@ pub(crate) struct Parser<'src> {
     #[cfg(feature = "stacker")]
     recursion_depth: usize,
 
+    /// Whether recursive parsing reached the stack probe threshold.
+    probed_recursion: bool,
+
     /// Reusable, nesting-safe scratch storage for expression lists.
     expr_scratch: ScratchBuffer<Expr>,
 
@@ -149,6 +152,7 @@ impl<'src> Parser<'src> {
             start_offset,
             #[cfg(feature = "stacker")]
             recursion_depth: 0,
+            probed_recursion: false,
             current_token_id: TokenId::default(),
             expr_scratch: ScratchBuffer::with_capacity(expr_capacity),
             keyword_scratch: ScratchBuffer::new(),
@@ -160,7 +164,11 @@ impl<'src> Parser<'src> {
     }
 
     /// Consumes the [`Parser`] and returns the parsed [`Parsed`].
-    pub(crate) fn parse(mut self) -> Parsed<Mod> {
+    pub(crate) fn parse(self) -> Parsed<Mod> {
+        self.parse_with_stack_probes().0
+    }
+
+    pub(crate) fn parse_with_stack_probes(mut self) -> (Parsed<Mod>, bool) {
         let syntax = self.maybe_grow_stack(|parser| match parser.options.mode {
             Mode::Expression | Mode::ParenthesizedExpression => {
                 Mod::Expression(parser.parse_single_expression())
@@ -168,7 +176,8 @@ impl<'src> Parser<'src> {
             Mode::Module | Mode::Ipython => Mod::Module(parser.parse_module()),
         });
 
-        self.finish(syntax)
+        let probed = self.probed_recursion;
+        (self.finish(syntax), probed)
     }
 
     /// Parses a single expression.
@@ -984,6 +993,7 @@ impl Parser<'_> {
 
     #[cold]
     fn grow_stack<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.probed_recursion = true;
         self.maybe_grow_stack(f)
     }
 }

@@ -11,7 +11,7 @@ use ruff_python_ast::{
 };
 use ruff_python_parser::{
     ParseError, ParseErrorType, ParseOptions, Parsed, parse_cells_unchecked,
-    parse_string_annotation, parse_unchecked,
+    parse_string_annotation, parse_unchecked_with_stack_probes,
 };
 
 use crate::files::File;
@@ -39,9 +39,9 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
     let python_version = file.python_version(db);
     let _span = tracing::trace_span!("parsed_module", ?source_file, %python_version).entered();
 
-    let parsed = parsed_module_impl(db, source_file, python_version);
+    let (parsed, probed) = parsed_module_impl(db, source_file, python_version);
 
-    ParsedModule::new(source_file, python_version, parsed)
+    ParsedModule::new(source_file, python_version, parsed, probed)
 }
 
 /// Syntax trees parsed during a single file check. An implementation module
@@ -53,51 +53,72 @@ struct Imports {
 }
 
 thread_local! {
-    static IMPORTS: RefCell<Option<Imports>> = const { RefCell::new(None) };
+    static IMPORTS: RefCell<Vec<Imports>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Try to release syntax that was needed only by this file check.
 /// Only the initial parse registers the tree. If a later importer needs to
 /// parse the same source again, that tree stays cached.
 pub fn with_import_scope<T>(check: impl FnOnce() -> T) -> T {
-    // Zero denotes a shared or reloaded tree. Check IDs are just cache hints.
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-
-    struct Restore(Option<Imports>);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IMPORTS.replace(self.0.take());
-        }
+    // Parentheses can nest deeply without adding any AST nodes. A reparse
+    // from a later import may have much less stack than the original parse.
+    if !ruff_python_parser::STACK_GROWTH_ENABLED {
+        return check();
     }
 
-    let guard = Restore(IMPORTS.replace(Some(Imports {
-        id: NEXT.fetch_add(1, Ordering::Relaxed),
-        modules: Vec::new(),
-    })));
-    let result = check();
-    let imports = IMPORTS.take();
-    drop(guard);
-    if let Some(imports) = imports {
-        for module in imports.modules {
-            if let Some(tree) = module.inner.load_full()
-                && tree.owner.load(Ordering::Relaxed) == imports.id
-                && Arc::strong_count(&tree) == 2
-            {
-                // The cache slot and our temporary reference are the two owners.
-                // A racing reader can still acquire its own Arc and use it safely.
-                module.clear_if_current(&tree);
+    // Keep the previous scope and cleanup temporaries off the file checker's
+    // stack. Inference can recurse deeply inside `check`.
+    struct Restore;
+
+    #[inline(never)]
+    fn enter() {
+        // Zero denotes a shared or reloaded tree. Check IDs are just cache hints.
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        IMPORTS.with_borrow_mut(|scopes| {
+            scopes.push(Imports {
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                modules: Vec::new(),
+            });
+        });
+    }
+
+    impl Drop for Restore {
+        #[inline(never)]
+        fn drop(&mut self) {
+            let imports = IMPORTS
+                .with_borrow_mut(Vec::pop)
+                .expect("each import scope must have been entered");
+            if std::thread::panicking() {
+                return;
+            }
+
+            for module in imports.modules {
+                if let Some(tree) = module.inner.load_full()
+                    && tree.owner.load(Ordering::Relaxed) == imports.id
+                    && Arc::strong_count(&tree) == 2
+                {
+                    // The cache slot and our temporary reference are the two owners.
+                    // A racing reader can still acquire its own Arc and use it safely.
+                    module.clear_if_current(&tree);
+                }
             }
         }
     }
-    result
+
+    enter();
+    let _guard = Restore;
+    check()
 }
 
 pub(super) fn disable_eviction(db: &mut dyn Db) {
     parsed_module::set_eviction_capacity(db, 0);
 }
 
-fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) -> Parsed<ModModule> {
+fn parsed_module_impl(
+    db: &dyn Db,
+    file: File,
+    target_version: PythonVersion,
+) -> (Parsed<ModModule>, bool) {
     // A bundled stub's AST is often enough for type inference. Only cache its decompressed
     // source if a caller asks for the text itself.
     let source = if file.path(db).is_vendored_path() {
@@ -113,11 +134,19 @@ fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) ->
     // surfaced instead of being masked by a later cell's content. Regular files take the existing
     // single-parse path.
     if let Some(notebook) = source.as_notebook() {
-        parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options)
+        // Only plain Python files can be recorded as imports.
+        (
+            parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options),
+            false,
+        )
     } else {
-        parse_unchecked(&source, options)
-            .try_into_module()
-            .expect("PySourceType always parses into a module")
+        let (parsed, probed) = parse_unchecked_with_stack_probes(&source, options);
+        (
+            parsed
+                .try_into_module()
+                .expect("PySourceType always parses into a module"),
+            probed,
+        )
     }
 }
 
@@ -173,13 +202,20 @@ pub struct ParsedModule {
 }
 
 impl ParsedModule {
-    fn new(file: File, python_version: PythonVersion, parsed: Parsed<ModModule>) -> Self {
-        let tree = indexed::IndexedModule::new(parsed);
-        IMPORTS.with_borrow(|scope| {
-            if let Some(scope) = scope {
-                tree.owner.store(scope.id, Ordering::Relaxed);
-            }
-        });
+    fn new(
+        file: File,
+        python_version: PythonVersion,
+        parsed: Parsed<ModModule>,
+        probed: bool,
+    ) -> Self {
+        // A later importer can run low on stack, forcing the recursive parser
+        // to allocate a stack segment for each sibling at the probe threshold.
+        let owner = if probed {
+            0
+        } else {
+            IMPORTS.with_borrow(|scope| scope.last().map_or(0, |scope| scope.id))
+        };
+        let tree = indexed::IndexedModule::new(parsed, owner);
         Self {
             file,
             python_version,
@@ -197,7 +233,7 @@ impl ParsedModule {
     /// Only the check that initiated the parse can release the syntax tree.
     pub fn record_import(&self) {
         IMPORTS.with_borrow_mut(|scope| {
-            if let Some(scope) = scope
+            if let Some(scope) = scope.last_mut()
                 && let Some(tree) = self.inner.load().as_ref()
                 && tree.owner.load(Ordering::Relaxed) == scope.id
             {
@@ -215,11 +251,10 @@ impl ParsedModule {
             Some(parsed) => parsed,
             None => {
                 // Re-parse the file.
-                let parsed = indexed::IndexedModule::new(parsed_module_impl(
-                    db,
-                    self.file,
-                    self.python_version,
-                ));
+                let parsed = indexed::IndexedModule::new(
+                    parsed_module_impl(db, self.file, self.python_version).0,
+                    0,
+                );
                 tracing::debug!(
                     "File `{}` was reparsed after being collected in the current Salsa revision",
                     self.file.path(db)
@@ -233,8 +268,7 @@ impl ParsedModule {
         // Ownership is only a cache hint. Readers hold an Arc across a
         // concurrent clear and later loads can recover from the cached source.
         let owner = parsed.owner.load(Ordering::Relaxed);
-        if owner != 0 && !IMPORTS.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.id == owner))
-        {
+        if owner != 0 && !IMPORTS.with_borrow(|scope| scope.last().is_some_and(|s| s.id == owner)) {
             parsed.owner.store(0, Ordering::Relaxed);
         }
 
@@ -686,6 +720,8 @@ mod indexed {
         let (index, max_index) = sub_indices(parent_index)?;
         let mut visitor = Visitor {
             overflowed: false,
+            depth: 0,
+            max_depth: 0,
             nodes: None,
             index,
             max_index,
@@ -707,12 +743,16 @@ mod indexed {
 
     impl IndexedModule {
         /// Create a new [`IndexedModule`] from the given AST.
-        pub fn new(parsed: Parsed<ModModule>) -> Arc<Self> {
+        pub fn new(parsed: Parsed<ModModule>, owner: usize) -> Arc<Self> {
+            const MAX_IMPORT_DEPTH: u32 = 64;
+
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
                 max_index: MAX_REAL_INDEX,
                 overflowed: false,
+                depth: 0,
+                max_depth: 0,
             };
 
             let mut inner = Arc::new(IndexedModule {
@@ -727,9 +767,19 @@ mod indexed {
                 .nodes
                 .expect("top-level AST visitor should collect indexed nodes")
                 .finish();
-            Arc::get_mut(&mut inner)
-                .expect("newly created indexed module should have a unique Arc")
-                .index = index;
+            let max_depth = visitor.max_depth;
+            let module = Arc::get_mut(&mut inner)
+                .expect("newly created indexed module should have a unique Arc");
+            module.index = index;
+
+            // Another importer may reach this module through a long chain of imports,
+            // leaving less stack for recursive indexing than the original parse had.
+            // Keep unusually deep trees cached to avoid repeating that traversal.
+            // Error recovery can discard deeply nested subtrees, so the final tree
+            // does not bound the stack used to parse an invalid module.
+            if max_depth <= MAX_IMPORT_DEPTH && module.parsed.has_valid_syntax() {
+                *module.owner.get_mut() = owner;
+            }
 
             inner
         }
@@ -768,6 +818,8 @@ mod indexed {
         max_index: u32,
         nodes: Option<IndexedNodesBuilder<'ast>>,
         overflowed: bool,
+        depth: u32,
+        max_depth: u32,
     }
 
     impl<'ast> Visitor<'ast> {
@@ -791,6 +843,18 @@ mod indexed {
     }
 
     impl<'a> SourceOrderVisitor<'a> for Visitor<'a> {
+        #[inline]
+        fn enter_node(&mut self, _node: AnyNodeRef<'a>) -> TraversalSignal {
+            self.depth += 1;
+            self.max_depth = self.max_depth.max(self.depth);
+            TraversalSignal::Traverse
+        }
+
+        #[inline]
+        fn leave_node(&mut self, _node: AnyNodeRef<'a>) {
+            self.depth -= 1;
+        }
+
         #[inline]
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             self.visit_node(stmt);
@@ -999,7 +1063,7 @@ mod indexed {
         #[should_panic(expected = "index out of bounds: the len is 65 but the index is 65")]
         fn indexed_nodes_chunk_boundary() {
             let parsed = ruff_python_parser::parse_module(&"pass\n".repeat(65)).unwrap();
-            let indexed = IndexedModule::new(parsed);
+            let indexed = IndexedModule::new(parsed, 0);
 
             assert_eq!(indexed.index.len(), 65);
             assert_eq!(indexed.index.get(63).1, RootNodeKind::Stmt);
@@ -1033,12 +1097,14 @@ class C[T](Base, metaclass=Meta):
 "#,
             )
             .expect("test source should parse");
-            let indexed = IndexedModule::new(parsed);
+            let indexed = IndexedModule::new(parsed, 0);
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
                 max_index: MAX_REAL_INDEX,
                 overflowed: false,
+                depth: 0,
+                max_depth: 0,
             };
             AnyNodeRef::from(indexed.parsed.syntax()).visit_source_order(&mut visitor);
             let nodes = visitor
@@ -1107,7 +1173,10 @@ mod tests {
             tree.node_count()
         });
         let parsed = parsed_module(&db, key);
-        assert!(parsed.inner.load().is_none());
+        assert_eq!(
+            parsed.inner.load().is_none(),
+            ruff_python_parser::STACK_GROWTH_ENABLED
+        );
 
         with_import_scope(|| {
             let tree = parsed.load(&db);
@@ -1116,6 +1185,57 @@ mod tests {
             assert!(!tree.unsupported_syntax_errors().is_empty());
         });
         assert!(parsed.inner.load().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn import_retention_depends_on_nesting_not_width() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        let deep = format!("def f():\n    return 0{}\n", "+1".repeat(128));
+        let wide = "x = 1\n".repeat(128);
+        // Parentheses add parser recursion but no nodes to the indexed tree.
+        let nested = format!(
+            "def f():\n    return {}[1, 2, 3]{}\n",
+            "(".repeat(18),
+            ")".repeat(18)
+        );
+        for (name, source, retained) in [
+            ("deep.py", deep, true),
+            ("wide.py", wide, false),
+            ("nested.py", nested, true),
+        ] {
+            db.write_file(name, source)?;
+            let file = system_path_to_file(&db, name).unwrap();
+            let key = PythonFile::new(&db, file, PythonVersion::latest_ty());
+            with_import_scope(|| {
+                let parsed = parsed_module(&db, key);
+                parsed.record_import();
+                assert!(parsed.load(&db).has_valid_syntax());
+            });
+            assert_eq!(
+                parsed_module(&db, key).inner.load().is_some(),
+                retained || !ruff_python_parser::STACK_GROWTH_ENABLED
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_import_stays_cached() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        // The invalid class pattern discards its dotted name during recovery.
+        let source = format!("match 0:\n    case (A{} as t)(): pass\n", ".x".repeat(128));
+        db.write_file("dep.py", source)?;
+        let file = system_path_to_file(&db, "dep.py").unwrap();
+        let key = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        with_import_scope(|| {
+            let parsed = parsed_module(&db, key);
+            parsed.record_import();
+            let tree = parsed.load(&db);
+            assert!(tree.has_invalid_syntax());
+            assert!(tree.node_count() < 64);
+        });
+        assert!(parsed_module(&db, key).inner.load().is_some());
         Ok(())
     }
 
@@ -1150,7 +1270,10 @@ mod tests {
             assert!(cancelled.is_err());
             parsed.record_import();
         });
-        assert!(parsed_module(&db, key).inner.load().is_none());
+        assert_eq!(
+            parsed_module(&db, key).inner.load().is_none(),
+            ruff_python_parser::STACK_GROWTH_ENABLED
+        );
         Ok(())
     }
 

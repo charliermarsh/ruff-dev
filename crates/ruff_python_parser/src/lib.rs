@@ -87,6 +87,9 @@ mod token_set;
 mod token_source;
 pub mod typing;
 
+/// Whether recursive parsing can grow the stack when it gets low.
+pub const STACK_GROWTH_ENABLED: bool = cfg!(feature = "stacker");
+
 /// Parse a full Python module usually consisting of multiple lines.
 ///
 /// This is a convenience function that can be used to parse a full Python program without having to
@@ -288,6 +291,17 @@ pub fn parse(source: &str, options: ParseOptions) -> Result<Parsed<Mod>, ParseEr
 /// and returns the [`Parsed`] as is.
 pub fn parse_unchecked(source: &str, options: ParseOptions) -> Parsed<Mod> {
     Parser::new(source, options).parse()
+}
+
+/// Like [`parse_unchecked`], also reporting whether recursive parsing probed
+/// for stack space. Repeating such parses with less stack available can
+/// require a new stack allocation for every sibling expression.
+/// The flag is always false when stack growth is disabled.
+pub fn parse_unchecked_with_stack_probes(
+    source: &str,
+    options: ParseOptions,
+) -> (Parsed<Mod>, bool) {
+    Parser::new(source, options).parse_with_stack_probes()
 }
 
 /// Parse the given Python source code using the specified [`PySourceType`].
