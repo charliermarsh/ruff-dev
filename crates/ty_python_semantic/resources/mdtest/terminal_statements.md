@@ -1512,6 +1512,50 @@ for i in range(1):
     import sys
 ```
 
+### Terminal conditions inside a loop with an exception handler
+
+The handler can contribute bindings to the next iteration. A call that never returns still makes the
+rest of the normal path unreachable, even when the call is itself a condition.
+
+```py
+from typing import Literal, Never, reveal_type
+
+class Box:
+    value: int | str | None
+
+def stop() -> Never:
+    raise RuntimeError
+
+def next_value(value: object) -> int | str | None:
+    return None
+
+def f(box: Box, running: bool, truth: Literal[True]) -> None:
+    x = box.value
+    y = None
+    while running:
+        reveal_type(x)  # revealed: int | str | None
+        reveal_type(y)  # revealed: None | int | str
+        try:
+            # error: [truthiness-test-of-none-union]
+            # error: [truthiness-test-of-none-union]
+            if x or y:
+                y = x
+            elif truth:
+                x = next_value(y)
+                raise RuntimeError
+            else:
+                y, x = x, "v"
+            if stop():
+                box.value = y
+                if x is not None and x == box.value:
+                    continue
+            reveal_type(x)  # revealed: Never
+        except RuntimeError:
+            y = next_value(x)
+
+        reveal_type(box.value)  # revealed: int | str | None
+```
+
 ## Nested functions
 
 Free references inside of a function body refer to variables defined in the containing scope.

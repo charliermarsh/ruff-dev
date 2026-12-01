@@ -4701,6 +4701,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 is_async,
                 ..
             }) => {
+                self.current_reachability_constraints_mut()
+                    .record_exception_handler();
                 for item @ ast::WithItem {
                     range: _,
                     node_index: _,
@@ -5089,6 +5091,8 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 range: _,
                 node_index: _,
             }) => {
+                self.current_reachability_constraints_mut()
+                    .record_exception_handler();
                 let was_in_try_statement = std::mem::replace(&mut self.in_try_statement, true);
                 self.record_ambiguous_reachability();
 

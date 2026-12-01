@@ -11,8 +11,7 @@ use ty_module_resolver::{
 
 use crate::dunder_all::dunder_all_names;
 use crate::reachability::{
-    NarrowingProjector, ReachabilityEvaluationCache, evaluate_reachability,
-    evaluate_reachability_with_cache,
+    NarrowingProjector, ReachabilityEvaluationCache, evaluate_reachability_with_cache,
 };
 use crate::types::{
     DeclaredType, KnownClass, MemberLookupPolicy, Type, TypeAndQualifiers, TypeQualifiers,
@@ -1701,11 +1700,29 @@ fn loop_header_reachability_impl<'db>(
     let live_bindings: Vec<_> = loop_header.bindings_for_place(place).collect();
     let use_exact_reachability = use_def.reachability_constraints().used_interiors().len()
         <= MAX_EXACT_LOOP_HEADER_REACHABILITY_NODES;
+    // Loop-back paths for different assignments can test the same predicates. Share
+    // their results only within this execution, so each fixpoint iteration starts fresh.
+    let cache = (cycle_initial_cache.is_none()
+        && use_exact_reachability
+        && live_bindings.len() > 1
+        && !use_def.reachability_constraints().has_exception_handlers())
+    .then(|| {
+        Box::new(ReachabilityEvaluationCache::new(
+            scope,
+            use_def.reachability_constraints(),
+        ))
+    });
     for live_binding in live_bindings {
         let reachability = if cycle_initial_cache.is_some() {
             Truthiness::Ambiguous
         } else if use_exact_reachability {
-            evaluate_reachability(db, use_def, live_binding.reachability_constraint())
+            evaluate_reachability_with_cache(
+                db,
+                cache.as_deref(),
+                use_def.reachability_constraints(),
+                use_def.predicates(),
+                live_binding.reachability_constraint(),
+            )
         } else if live_binding.reachability_constraint()
             == ScopedReachabilityConstraintId::ALWAYS_FALSE
         {

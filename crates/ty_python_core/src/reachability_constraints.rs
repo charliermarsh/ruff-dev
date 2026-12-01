@@ -150,6 +150,7 @@ const MAX_INTERIOR_NODES: usize = 512 * 1024;
 /// A collection of reachability constraints for a given scope.
 #[derive(Debug, PartialEq, Eq, get_size2::GetSize)]
 pub struct ReachabilityConstraints {
+    has_exception_handlers: bool,
     /// The interior TDD nodes that were marked as used when being built.
     used_interiors: Box<[InteriorNode]>,
     /// A bit vector indicating which interior TDD nodes were marked as used. This is indexed by
@@ -161,6 +162,12 @@ pub struct ReachabilityConstraints {
 }
 
 impl ReachabilityConstraints {
+    /// Returns whether control flow in this scope includes exception handlers or
+    /// context managers that can suppress exceptions.
+    pub fn has_exception_handlers(&self) -> bool {
+        self.has_exception_handlers
+    }
+
     /// Look up an interior node by its constraint ID.
     pub fn get_interior_node(&self, id: ScopedReachabilityConstraintId) -> InteriorNode {
         debug_assert!(!id.is_terminal());
@@ -184,6 +191,7 @@ impl ReachabilityConstraints {
 
 #[derive(Debug, Default)]
 pub struct ReachabilityConstraintsBuilder {
+    has_exception_handlers: bool,
     interiors: InternedNodes<ScopedReachabilityConstraintId, InteriorNode>,
     not_cache: FxHashMap<ScopedReachabilityConstraintId, ScopedReachabilityConstraintId>,
     and_cache: BinaryConstraintCache<ScopedReachabilityConstraintId>,
@@ -191,6 +199,10 @@ pub struct ReachabilityConstraintsBuilder {
 }
 
 impl ReachabilityConstraintsBuilder {
+    pub(super) fn record_exception_handler(&mut self) {
+        self.has_exception_handlers = true;
+    }
+
     /// Returns whether new constraint combinations may lose precision at the arena limit.
     pub(crate) fn is_saturated(&self) -> bool {
         self.interiors.len() >= MAX_INTERIOR_NODES
@@ -210,6 +222,7 @@ impl ReachabilityConstraintsBuilder {
         }
         let (used_interiors, used_indices) = self.interiors.into_used_nodes();
         ReachabilityConstraints {
+            has_exception_handlers: self.has_exception_handlers,
             used_interiors,
             used_indices,
         }

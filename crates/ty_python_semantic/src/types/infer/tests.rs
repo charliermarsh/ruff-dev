@@ -682,6 +682,80 @@ fn aliased_receiver_type_is_independent_of_file_order() -> anyhow::Result<()> {
 }
 
 #[test]
+fn shared_loop_back_predicates_track_changes_to_callee() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_dedented(
+        "/src/main.py",
+        r#"
+        from typing import reveal_type
+        from dependency import callback
+
+        def f(running: bool, branch: bool) -> None:
+            result = 0
+            while running:
+                reveal_type(result)
+                if branch:
+                    result = 1
+                else:
+                    result = 2
+                callback()
+        "#,
+    )?;
+
+    // Both assignments can reach the next iteration only if the callback returns.
+    for (return_type, expected) in [
+        ("None", "Literal[0, 1, 2]"),
+        ("NoReturn", "Literal[0]"),
+        ("None", "Literal[0, 1, 2]"),
+    ] {
+        db.write_file(
+            "/src/dependency.pyi",
+            format!("from typing import NoReturn\ndef callback() -> {return_type}: ..."),
+        )?;
+        assert_revealed_type(&db, "/src/main.py", expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_back_conditions_track_an_imported_flag() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_dedented(
+        "/src/main.py",
+        r#"
+        from typing import reveal_type
+        from dependency import enabled
+
+        def f(running: bool, skip: bool, branch: bool) -> None:
+            result = 0
+            while running:
+                reveal_type(result)
+                if skip:
+                    continue
+                if not enabled:
+                    break
+                if branch:
+                    result = 1
+                else:
+                    result = 2
+        "#,
+    )?;
+
+    for (enabled, expected) in [
+        ("True", "Literal[0, 1, 2]"),
+        ("False", "Literal[0]"),
+        ("True", "Literal[0, 1, 2]"),
+    ] {
+        db.write_file(
+            "/src/dependency.pyi",
+            format!("from typing import Literal\nenabled: Literal[{enabled}]"),
+        )?;
+        assert_revealed_type(&db, "/src/main.py", expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn loop_predicate_tracks_changes_to_bool_method() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_dedented(

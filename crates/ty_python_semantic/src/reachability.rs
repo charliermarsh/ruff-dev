@@ -635,6 +635,8 @@ fn predicate_scope<'db>(db: &'db dyn Db, predicate: &Predicate<'db>) -> ScopeId<
 /// structure of the constraint, so every thread takes the same path. A condition whose branches
 /// are all terminals has no call prefix to warm unless it is itself a statement call. Small
 /// scopes evaluate calls on demand because their reverse call chains are already bounded.
+// Don't retain the range analysis stack frame across recursive predicate evaluation.
+#[inline(never)]
 fn analyze_non_terminal_calls_up_to_predicate<'db>(
     db: &'db dyn Db,
     scope: ScopeId<'db>,
@@ -774,16 +776,46 @@ fn evaluate_reachability_constraint<'db>(
     };
     analyze_non_terminal_calls_up_to_predicate(db, scope, predicates, root);
 
+    let evaluator = PredicateEvaluator {
+        entries: predicates,
+        cache: predicate_cache,
+    };
+
+    // Don't keep a traversal stack alive across inference for a single test.
+    // For example, each arm of a long sequence of conditional assignments may
+    // depend on the previous assignment's reachability.
+    if let (Some(yes), Some(no), Some(unknown)) = (
+        terminal_reachability(root.if_true()),
+        terminal_reachability(root.if_false()),
+        terminal_reachability(root.if_ambiguous()),
+    ) {
+        return match evaluator.evaluate(db, &ProgramEnvironment::from_scope(scope), root.atom()) {
+            Truthiness::AlwaysTrue => yes,
+            Truthiness::AlwaysFalse => no,
+            Truthiness::Ambiguous => unknown,
+            Truthiness::Uninhabited => yes.and(no),
+        };
+    }
+
+    // A handler can rejoin the loop from a partially evaluated condition. Retain
+    // the original query order for these graphs because the provisional types
+    // seen during cycle recovery can otherwise lose narrowing on the normal path.
+    let (id, boundary) = if predicate_cache.is_some()
+        && !constraints.has_exception_handlers()
+        && required_outcome(root).is_some()
+    {
+        evaluate_required_prefix(db, scope, constraints, evaluator, id)
+    } else {
+        (id, CheckpointBoundary::default())
+    };
     evaluate_reachability_path(
         db,
         scope,
         constraints,
-        PredicateEvaluator {
-            entries: predicates,
-            cache: predicate_cache,
-        },
+        evaluator,
         id,
         INITIAL_CHECKPOINT_MASK,
+        boundary,
     )
     .resolve(db, scope)
 }
@@ -897,6 +929,65 @@ impl<'a, 'db> PredicateEvaluator<'a, 'db> {
     }
 }
 
+/// Returns the polarity of a test whose only possible continuation is its ambiguous
+/// branch. The other branch cannot reach the destination, so an uninhabited test
+/// also rules out the entire path.
+fn required_outcome(node: InteriorNode) -> Option<bool> {
+    if node.if_false() == ScopedReachabilityConstraintId::ALWAYS_FALSE
+        && node.if_true() == node.if_ambiguous()
+    {
+        Some(true)
+    } else if node.if_true() == ScopedReachabilityConstraintId::ALWAYS_FALSE
+        && node.if_false() == node.if_ambiguous()
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Visit the first conjunction in source order. A later test can depend on all
+/// the preceding ones, particularly for loop-carried bindings. Stop at the first
+/// branch or checkpoint so the remaining walk is unchanged.
+///
+/// Keep the temporary list off the stack during the general walk. Recursively
+/// inferring a chain of dependent conditions can nest many reachability checks.
+#[inline(never)]
+fn evaluate_required_prefix<'db>(
+    db: &'db dyn Db,
+    scope: ScopeId<'db>,
+    constraints: &ReachabilityConstraints,
+    predicates: PredicateEvaluator<'_, 'db>,
+    mut id: ScopedReachabilityConstraintId,
+) -> (ScopedReachabilityConstraintId, CheckpointBoundary) {
+    let mut boundary = CheckpointBoundary::default();
+    let mut tests = Vec::new();
+    while terminal_reachability(id).is_none() {
+        let node = constraints.get_interior_node(id);
+        let Some(positive) = required_outcome(node) else {
+            break;
+        };
+        let mut next_boundary = boundary;
+        if next_boundary.crossed(node.atom(), INITIAL_CHECKPOINT_MASK) {
+            break;
+        }
+        boundary = next_boundary;
+        tests.push((node.atom(), positive));
+        id = node.if_ambiguous();
+    }
+    let env = ProgramEnvironment::from_scope(scope);
+    for &(atom, positive) in tests.iter().rev() {
+        if !predicates
+            .evaluate(db, &env, atom)
+            .negate_if(!positive)
+            .may_be_true()
+        {
+            return (ScopedReachabilityConstraintId::ALWAYS_FALSE, boundary);
+        }
+    }
+    (id, boundary)
+}
+
 /// Walk a segment of a reachability decision diagram.
 ///
 /// An inhabited predicate selects its true, false, or ambiguous branch. An uninhabited predicate
@@ -911,11 +1002,13 @@ fn evaluate_reachability_path<'db>(
     predicates: PredicateEvaluator<'_, 'db>,
     mut id: ScopedReachabilityConstraintId,
     mask: u32,
+    mut boundary: CheckpointBoundary,
 ) -> ReachabilitySegment {
     let env = ProgramEnvironment::from_scope(scope);
-    let mut boundary = CheckpointBoundary::default();
-    let mut pending = SmallVec::<[(_, _); 2]>::new();
-    let mut seen: Option<FxHashSet<ScopedReachabilityConstraintId>> = None;
+    // Only uninhabited conditions need branch state. Keep the traversal
+    // frame small when inference recursively evaluates linked conditions.
+    let mut pending = Vec::new();
+    let mut seen: Option<Box<FxHashSet<ScopedReachabilityConstraintId>>> = None;
     let mut result = Truthiness::AlwaysTrue;
 
     loop {
@@ -947,7 +1040,7 @@ fn evaluate_reachability_path<'db>(
                         // An uninhabited condition cannot take either branch. Retain only paths
                         // that bypass the condition, which are represented in both branches.
                         pending.push((node.if_false(), boundary));
-                        seen.get_or_insert_with(FxHashSet::default);
+                        seen.get_or_insert_default();
                         node.if_true()
                     }
                 };
@@ -990,6 +1083,7 @@ fn evaluate_reachability_checkpoint<'db>(
         PredicateEvaluator::uncached(predicates),
         id,
         mask,
+        CheckpointBoundary::default(),
     )
 }
 
