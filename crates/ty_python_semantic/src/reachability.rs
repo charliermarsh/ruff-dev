@@ -1947,6 +1947,9 @@ fn analyze_single_pattern_predicate_kind<'db>(
 fn analyze_non_terminal_call<'db>(db: &'db dyn Db, call: CallableAndCallExpr<'db>) -> Truthiness {
     let callable = call.callable(db);
     let env = ProgramEnvironment::from_scope(callable.scope(db));
+    if !call.is_await(db) && calls_unannotated_module_function(db, &env, callable) {
+        return Truthiness::AlwaysTrue;
+    }
     // We first infer just the type of the callable. In the most likely case that the function is
     // not marked with `NoReturn`, or that it always returns `NoReturn`, doing so allows us to avoid
     // the more expensive work of inferring the entire call expression (which could involve
@@ -1958,6 +1961,46 @@ fn analyze_non_terminal_call<'db>(db: &'db dyn Db, call: CallableAndCallExpr<'db
     is_non_terminal_call(db, &env, ty, call.is_await(db), || {
         infer_same_file_expression_type(db, call.call_expr(db), TypeContext::default())
     })
+}
+
+/// Looking up the attribute can depend on the reachability of every statement
+/// before its definition in the imported module. The signature of an undecorated
+/// function without a return annotation exposes Unknown. If it is unreachable,
+/// exclude fallback attributes on `ModuleType` and `object` before treating the
+/// callee as unknown.
+///
+/// Keep receiver inference off the recursive fallback stack on import chains.
+#[inline(never)]
+fn calls_unannotated_module_function<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callable: Expression<'db>,
+) -> bool {
+    if !callable.scope(db).file_scope_id(db).is_global() {
+        return false;
+    }
+    let Some((receiver, name)) = ty_python_core::expression::callee_receiver(db, callable) else {
+        return false;
+    };
+    let Type::ModuleLiteral(module) =
+        infer_same_file_expression_type(db, *receiver, TypeContext::default())
+    else {
+        return false;
+    };
+    let target = module.module(db);
+    let Some(file) = target.file(db) else {
+        return false;
+    };
+    !target.kind(db).is_package()
+        && target.known(db).is_none()
+        && ty_python_core::is_plain_module_function(
+            db,
+            ty_python_core::ProgramFile::new(db, file, env.program(db)),
+            name.clone(),
+        )
+        && imported_symbol(db, env, None, name, None)
+            .place
+            .is_undefined()
 }
 
 /// Shares terminal-call classification between scope reachability and defensive-check exemptions.
@@ -2443,6 +2486,37 @@ class TargetB:
         // Enter the range directly so it becomes the cycle head when inferring `other.target`
         // reaches the other module and then re-enters this scope.
         analyze_non_terminal_call_range(&db, setup_scope, 0, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn module_call_tracks_changes_to_return_annotation() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        let unannotated = "def initialize(): ...";
+        db.write_files([
+            ("/src/provider.py", unannotated),
+            ("/src/client.py", "import provider\nprovider.initialize()\n"),
+        ])?;
+        let file = system_path_to_file(&db, "/src/client.py")?;
+        let is_reachable = |db: &crate::db::tests::TestDb| {
+            let program_file = ProgramFile::new(db, file, db.program_environment().program(db));
+            is_end_of_scope_reachable(db, FileScopeId::global().to_scope_id(db, program_file))
+        };
+        assert!(is_reachable(&db));
+        db.write_file(
+            "/src/provider.py",
+            "from typing import NoReturn\ndef initialize() -> NoReturn: ...",
+        )?;
+        assert!(!is_reachable(&db));
+        db.write_file("/src/provider.py", unannotated)?;
+        assert!(is_reachable(&db));
+
+        // An overload can give an unannotated implementation a terminal signature.
+        db.write_file(
+            "/src/provider.py",
+            "from typing import overload, NoReturn\n@overload\ndef initialize() -> NoReturn: ...\n@overload\ndef initialize(x: int) -> NoReturn: ...\ndef initialize(x=0): ...",
+        )?;
+        assert!(!is_reachable(&db));
         Ok(())
     }
 

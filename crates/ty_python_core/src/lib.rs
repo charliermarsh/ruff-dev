@@ -272,6 +272,55 @@ pub fn global_scope<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> ScopeId<'db
     FileScopeId::global().to_scope_id(db, file)
 }
 
+/// Check whether the only definition of a module attribute is a synchronous
+/// function with no decorators or explicit return annotation.
+///
+/// It need not be reachable. For a missing attribute, consider fallbacks on the
+/// module type separately. Exclude modules with their own attribute hook here.
+#[salsa::tracked(returns(copy), heap_size=ruff_memory_usage::heap_size)]
+#[allow(clippy::needless_pass_by_value, reason = "Salsa owns the query key")]
+pub fn is_plain_module_function<'db>(db: &'db dyn Db, file: ProgramFile<'db>, name: Name) -> bool {
+    let index = semantic_index(db, file);
+    let global = FileScopeId::global();
+    let table = index.place_table(global);
+    let Some(symbol) = table.symbol_id(&name) else {
+        return false;
+    };
+    if table.symbol_id("__getattr__").is_some() {
+        return false;
+    }
+
+    let map = index.use_def_map(global);
+    let Some(binding) = map.end_of_scope_symbol_bindings(symbol).as_single() else {
+        return false;
+    };
+    let Some(definition) = binding.binding.definition() else {
+        return false;
+    };
+    let definition::DefinitionKind::Function(function) = definition.kind(db) else {
+        return false;
+    };
+    // A preceding overload, another annotation, a narrowing or a rebinding
+    // could change the signature seen by an importer.
+    if function.has_decorators()
+        || binding.narrowing_constraint.constraint() != ScopedNarrowingConstraint::ALWAYS_TRUE
+        || !map
+            .reachable_symbol_declarations(symbol)
+            .filter_map(|row| row.declaration.definition())
+            .eq([definition])
+        || !map
+            .reachable_symbol_bindings(symbol)
+            .filter_map(|row| row.binding.definition())
+            .eq([definition])
+    {
+        return false;
+    }
+
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let node = function.node(&module);
+    !node.is_async && node.returns.is_none()
+}
+
 pub enum EnclosingSnapshotResult<'map, 'db> {
     FoundConstraint(ScopedNarrowingConstraint),
     FoundBindings(BindingWithConstraintsIterator<'map, 'db>),
