@@ -1114,6 +1114,36 @@ mod tests {
     }
 
     #[test]
+    fn frozen_check_uses_unchecked_implementation_imports() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let project = SystemPathBuf::from("/project");
+        system.memory_file_system().write_files_all([
+            (
+                project.join("ty.toml"),
+                "[environment]\nextra-paths = [\"../lib\"]",
+            ),
+            (
+                SystemPathBuf::from("/lib/dependency.py"),
+                "x: int = 'unchecked'\ny: str = 'hello'",
+            ),
+            (project.join("a.py"), "from dependency import x\na: str = x"),
+            (project.join("b.py"), "from dependency import y\nb: int = y"),
+        ])?;
+
+        let metadata = ProjectMetadata::discover(&project, &system)?;
+        let mut db = ProjectDatabase::fallible(metadata, system)?;
+        db.freeze();
+        let diagnostics = db.check();
+        assert_eq!(diagnostics.len(), 2);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|diagnostic| diagnostic.id().as_str() == "invalid-assignment")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn search_root_registration() -> anyhow::Result<()> {
         let system = TestSystem::default();
         let project = SystemPathBuf::from("/project");

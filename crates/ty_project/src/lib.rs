@@ -556,7 +556,13 @@ impl Project {
                 let _entered = check_file_span.entered();
                 let program_file = db.program_file(file);
 
-                match check_file_impl(db, program_file) {
+                let check = || check_file_impl(db, program_file);
+                let result = if ruff_db::Db::files(db).is_frozen() {
+                    ruff_db::parsed::with_import_scope(check)
+                } else {
+                    check()
+                };
+                match result {
                     Ok(diagnostics) => {
                         reporter.report_checked_file(db, file, diagnostics);
 

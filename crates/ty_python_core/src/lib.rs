@@ -79,7 +79,15 @@ pub use program_file::ProgramFile;
 pub fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> SemanticIndex<'db> {
     let _span = tracing::trace_span!("semantic_index", ?file).entered();
 
-    let module = parsed_module(db, file.python_file(db)).load(db);
+    let parsed = parsed_module(db, file.python_file(db));
+    let module = parsed.load(db);
+    if db.files().is_frozen()
+        && file.file(db).path(db).is_system_path()
+        && file.file(db).source_type(db).is_py_file()
+        && !db.should_check_file(file.file(db))
+    {
+        parsed.record_import();
+    }
 
     SemanticIndexBuilder::new(db, file, &module).build()
 }

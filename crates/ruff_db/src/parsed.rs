@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -40,6 +42,55 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
     let parsed = parsed_module_impl(db, source_file, python_version);
 
     ParsedModule::new(source_file, python_version, parsed)
+}
+
+/// Syntax trees parsed during a single file check. An implementation module
+/// sometimes only provides a single imported name. Its semantic index and
+/// inferred types outlive the syntax needed to compute them.
+struct Imports {
+    id: usize,
+    modules: Vec<ParsedModule>,
+}
+
+thread_local! {
+    static IMPORTS: RefCell<Option<Imports>> = const { RefCell::new(None) };
+}
+
+/// Try to release syntax that was needed only by this file check.
+/// Only the initial parse registers the tree. If a later importer needs to
+/// parse the same source again, that tree stays cached.
+pub fn with_import_scope<T>(check: impl FnOnce() -> T) -> T {
+    // Zero denotes a shared or reloaded tree. Check IDs are just cache hints.
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+
+    struct Restore(Option<Imports>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IMPORTS.replace(self.0.take());
+        }
+    }
+
+    let guard = Restore(IMPORTS.replace(Some(Imports {
+        id: NEXT.fetch_add(1, Ordering::Relaxed),
+        modules: Vec::new(),
+    })));
+    let result = check();
+    let imports = IMPORTS.take();
+    drop(guard);
+    if let Some(imports) = imports {
+        for module in imports.modules {
+            if let Some(tree) = module.inner.load_full()
+                && tree.owner.load(Ordering::Relaxed) == imports.id
+                && Arc::strong_count(&tree) == 2
+            {
+                // The cache slot and our temporary reference are the two owners.
+                // A racing reader can still acquire its own Arc and use it safely.
+                module.clear_if_current(&tree);
+            }
+        }
+    }
+    result
 }
 
 pub(super) fn disable_eviction(db: &mut dyn Db) {
@@ -123,14 +174,38 @@ pub struct ParsedModule {
 
 impl ParsedModule {
     fn new(file: File, python_version: PythonVersion, parsed: Parsed<ModModule>) -> Self {
+        let tree = indexed::IndexedModule::new(parsed);
+        IMPORTS.with_borrow(|scope| {
+            if let Some(scope) = scope {
+                tree.owner.store(scope.id, Ordering::Relaxed);
+            }
+        });
         Self {
             file,
             python_version,
-            inner: Arc::new(ArcSwapOption::new(Some(indexed::IndexedModule::new(
-                parsed,
-            )))),
+            inner: Arc::new(ArcSwapOption::new(Some(tree))),
         }
     }
+
+    // A clear followed by a reload can replace the tree after we looked at it.
+    // Keep the original Arc alive through the comparison to prevent address reuse.
+    fn clear_if_current(&self, tree: &Arc<indexed::IndexedModule>) {
+        self.inner.compare_and_swap(tree, None);
+    }
+
+    /// Track an implementation dependency when first building its semantic index.
+    /// Only the check that initiated the parse can release the syntax tree.
+    pub fn record_import(&self) {
+        IMPORTS.with_borrow_mut(|scope| {
+            if let Some(scope) = scope
+                && let Some(tree) = self.inner.load().as_ref()
+                && tree.owner.load(Ordering::Relaxed) == scope.id
+            {
+                scope.modules.push(self.clone());
+            }
+        });
+    }
+
     /// Loads a reference to the parsed module.
     ///
     /// Note that holding on to the reference will prevent garbage collection
@@ -154,6 +229,14 @@ impl ParsedModule {
                 parsed
             }
         };
+
+        // Ownership is only a cache hint. Readers hold an Arc across a
+        // concurrent clear and later loads can recover from the cached source.
+        let owner = parsed.owner.load(Ordering::Relaxed);
+        if owner != 0 && !IMPORTS.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.id == owner))
+        {
+            parsed.owner.store(0, Ordering::Relaxed);
+        }
 
         ParsedModuleRef {
             indexed: parsed,
@@ -280,6 +363,7 @@ impl Drop for ParsedModuleGuard {
 
 mod indexed {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     use ruff_python_ast::visitor::source_order::*;
     use ruff_python_ast::*;
@@ -288,6 +372,7 @@ mod indexed {
     /// A wrapper around the AST that allows access to AST nodes by index.
     #[derive(Debug, get_size2::GetSize)]
     pub struct IndexedModule {
+        pub(super) owner: AtomicUsize,
         index: IndexedNodes,
         pub parsed: Parsed<ModModule>,
     }
@@ -631,6 +716,7 @@ mod indexed {
             };
 
             let mut inner = Arc::new(IndexedModule {
+                owner: AtomicUsize::new(0),
                 parsed,
                 index: IndexedNodes::default(),
             });
@@ -991,10 +1077,12 @@ class C[T](Base, metaclass=Meta):
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::Db;
     use crate::PythonFile;
     use crate::files::{system_path_to_file, vendored_path_to_file};
-    use crate::parsed::parsed_module;
+    use crate::parsed::{parsed_module, with_import_scope};
     use crate::source::source_text;
     use crate::system::{
         DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemVirtualPath,
@@ -1004,6 +1092,103 @@ mod tests {
     use ruff_python_ast::PythonVersion;
     use salsa::EventKind;
     use zip::CompressionMethod;
+
+    #[test]
+    fn exclusive_import_reloads_once() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        db.write_file("dep.py", "type Alias = int")?;
+        let file = system_path_to_file(&db, "dep.py").unwrap();
+        let key = PythonFile::new(&db, file, PythonVersion::PY311);
+        let count = with_import_scope(|| {
+            let parsed = parsed_module(&db, key);
+            parsed.record_import();
+            let tree = parsed.load(&db);
+            assert!(!tree.unsupported_syntax_errors().is_empty());
+            tree.node_count()
+        });
+        let parsed = parsed_module(&db, key);
+        assert!(parsed.inner.load().is_none());
+
+        with_import_scope(|| {
+            let tree = parsed.load(&db);
+            parsed.record_import();
+            assert_eq!(tree.node_count(), count);
+            assert!(!tree.unsupported_syntax_errors().is_empty());
+        });
+        assert!(parsed.inner.load().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_import_stays_cached() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        db.write_file("dep.py", "x = 1")?;
+        let file = system_path_to_file(&db, "dep.py").unwrap();
+        let key = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        with_import_scope(|| {
+            let parsed = parsed_module(&db, key);
+            parsed.record_import();
+            with_import_scope(|| {
+                assert!(parsed.load(&db).has_valid_syntax());
+            });
+        });
+        assert!(parsed_module(&db, key).inner.load().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn unwinding_restores_parent_import_scope() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        db.write_file("dep.py", "x = 1")?;
+        let file = system_path_to_file(&db, "dep.py").unwrap();
+        let key = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        with_import_scope(|| {
+            let parsed = parsed_module(&db, key);
+            let cancelled = std::panic::catch_unwind(|| {
+                with_import_scope(|| panic!("cancel nested check"));
+            });
+            assert!(cancelled.is_err());
+            parsed.record_import();
+        });
+        assert!(parsed_module(&db, key).inner.load().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_clear_keeps_reader_and_replacement_alive() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        db.write_file("dep.py", "x = 1")?;
+        let file = system_path_to_file(&db, "dep.py").unwrap();
+        let key = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        let parsed = parsed_module(&db, key);
+        let reader = parsed.load(&db);
+        std::thread::scope(|scope| {
+            scope.spawn(|| parsed.clear());
+        });
+        let replacement = parsed.load(&db);
+        assert!(!Arc::ptr_eq(&reader.indexed, &replacement.indexed));
+        parsed.clear_if_current(&reader.indexed);
+        assert!(Arc::ptr_eq(&replacement.indexed, &parsed.load(&db).indexed));
+        assert_eq!(reader.syntax(), replacement.syntax());
+        Ok(())
+    }
+
+    #[test]
+    fn edited_import_uses_current_source() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        db.write_file("dep.py", "x = 1")?;
+        let file = system_path_to_file(&db, "dep.py").unwrap();
+        let key = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        with_import_scope(|| {
+            let parsed = parsed_module(&db, key);
+            parsed.record_import();
+            assert!(parsed.load(&db).has_valid_syntax());
+        });
+        db.write_file("dep.py", "x =")?;
+        let key = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        assert!(!parsed_module(&db, key).load(&db).has_valid_syntax());
+        Ok(())
+    }
 
     #[test]
     fn python_file() -> crate::system::Result<()> {
