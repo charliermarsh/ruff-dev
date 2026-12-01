@@ -154,7 +154,9 @@ use crate::types::{
     extract_fixed_length_iterable_element_types, infer_complete_scope_types, infer_scope_types,
     is_discarded_dict_key_assignment, todo_type,
 };
-use crate::{AnalysisSettings, Db, DisplaySettings, FxIndexSet, FxOrderSet, SemanticModel};
+use crate::{
+    AnalysisSettings, Db, DisplaySettings, FxIndexSet, FxOrderSet, Program, SemanticModel,
+};
 use ty_python_core::ast_ids::PlaceUse;
 use ty_python_core::definition::{
     AnnotatedAssignmentDefinitionKind, AssignmentDefinitionKind, BindingsOwner,
@@ -8451,31 +8453,36 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             return infer(self, tcx);
         };
 
+        self.try_collection_targets(tcx, &narrowed_tys, &mut infer)
+            .or_else(|| infer(self, tcx))
+    }
+
+    // Keep speculative builders out of the recursive call stack when
+    // no narrowing is required.
+    fn try_collection_targets(
+        &mut self,
+        tcx: TypeContext<'db>,
+        narrowed_tys: &[Type<'db>],
+        infer: &mut dyn FnMut(&mut Self, TypeContext<'db>) -> Option<Type<'db>>,
+    ) -> Option<Type<'db>> {
+        let db = self.db();
+        let env = self.program_environment();
         let teardown_expression_cache = self.setup_expression_cache();
-        let mut try_narrow = |narrowed_ty| {
-            let mut speculative_builder = self.speculate();
-
-            // Attempt to infer the collection using the narrowed type context.
-            let inferred_ty = infer(
-                &mut speculative_builder,
-                tcx.with_expected_type(Some(narrowed_ty)),
-            )?;
-
-            // Ensure the inferred return type is assignable to the narrowed declared type.
-            if !inferred_ty.is_assignable_to(db, env, narrowed_ty) {
-                return None;
+        let mut narrowed = Vec::new();
+        for &narrowed_ty in narrowed_tys {
+            if narrowed_ty.class_specialization(db, env).is_none() {
+                continue;
             }
 
-            // Successfully narrowed to an element of the union.
-            Some((inferred_ty, speculative_builder))
-        };
-
-        // If the type context is a union, attempt to narrow to each element.
-        let mut narrowed = narrowed_tys
-            .iter()
-            .filter(|ty| ty.class_specialization(db, env).is_some())
-            .filter_map(|ty| try_narrow(*ty))
-            .collect::<Vec<_>>();
+            let mut speculative_builder = self.speculate();
+            if let Some(inferred_ty) = infer(
+                &mut speculative_builder,
+                tcx.with_expected_type(Some(narrowed_ty)),
+            ) && inferred_ty.is_assignable_to(db, env, narrowed_ty)
+            {
+                narrowed.push((inferred_ty, speculative_builder));
+            }
+        }
 
         let result = if narrowed.len() > 1 {
             // If there are multiple applicable type contexts, infer the elements without
@@ -8493,7 +8500,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             self.teardown_expression_cache();
         }
 
-        result.or_else(|| infer(self, tcx))
+        result
     }
 
     // Infer the type of a collection literal expression.
@@ -8537,6 +8544,15 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         // `collection_ty` is `list`.
         let tcx = tcx.map(|annotation| {
             let collection_ty = collection_class.to_instance(db, env);
+            // Sibling lists can have the same union context. If no single
+            // alternative fits, each list must also try the full union.
+            if collection_class == KnownClass::List
+                && matches!(annotation, Type::Union(_) | Type::TypeAlias(_))
+                && let Some(filtered) =
+                    filtered_list_context(db, env.program(db), class, annotation, collection_ty)
+            {
+                return filtered;
+            }
             annotation
                 .discard_disjoint_union_elements(db, env, collection_ty, inferable)
                 .or_never()
@@ -8673,6 +8689,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 .any(|elts| matches!(elts.as_slice(), [None, Some(_)]));
 
         let mut pre_inferred_elt_tys = None;
+        let mut pending_list = None;
 
         // Avoid projecting and solving a constraint set when contextual inference has already
         // provided the complete specialization and every literal element is compatible with it.
@@ -8729,6 +8746,34 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                     generic_context.specialize_recursive(db, specialization.into_iter().map(Some))
                 });
                 return Type::from(class_type).to_instance_approximation(db, env);
+            }
+
+            // Different lists can provide the same evidence in a speculative
+            // check. Once their expressions and diagnostics have been inferred,
+            // a concrete context rules out syntax-sensitive tuple promotion.
+            if collection_class == KnownClass::List
+                && let Some(cache) = &self.expression_cache
+                && tcx.kind() != TypeContextKind::CollectionPeer
+                && let Some(target) = tcx.expected_type()
+                && let [context] = specialization.as_slice()
+                && !context.is_dynamic()
+                && elts
+                    .iter()
+                    .all(|row| row[0].is_some_and(|elt| !elt.is_starred_expr()))
+                && let Some(elements) = inferred_elts
+                    .iter()
+                    .map(|row| row[0])
+                    .collect::<Option<_>>()
+            {
+                let key = ContextualList {
+                    target,
+                    context: *context,
+                    elements,
+                };
+                if let Some(&ty) = cache.borrow().lists.get(&key) {
+                    return Some(ty);
+                }
+                pending_list = Some(key);
             }
 
             pre_inferred_elt_tys = Some(inferred_elts);
@@ -9014,7 +9059,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             Type::from(class_type).to_instance_approximation(db, env)
         };
 
-        let collection_ty = solve(&mut builder)?;
+        let mut collection_ty = solve(&mut builder)?;
 
         // If the result collection type is incompatible with the type context, re-solve without
         // type context for more precise diagnostics.
@@ -9029,7 +9074,13 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 }
             }
 
-            return solve(&mut builder);
+            collection_ty = solve(&mut builder)?;
+        }
+
+        if let Some(key) = pending_list
+            && let Some(cache) = &self.expression_cache
+        {
+            cache.borrow_mut().lists.insert(key, collection_ty);
         }
 
         Some(collection_ty)
@@ -13447,6 +13498,39 @@ struct ChainedBooleanResult<'db> {
     preceding_truthiness: Truthiness,
 }
 
+/// Cache the input to contextual inference independently of the elements.
+/// Return `None` during a cycle to let the caller use provisional types.
+#[salsa::tracked(returns(copy), cycle_result=|_, _, _, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+fn filtered_list_context<'db>(
+    db: &'db dyn Db,
+    program: Program<'db>,
+    class: crate::types::StaticClassLiteral<'db>,
+    annotation: Type<'db>,
+    collection_ty: Type<'db>,
+) -> Option<Type<'db>> {
+    let env = ProgramEnvironment::from_program(program);
+    Some(
+        annotation
+            .discard_disjoint_union_elements(
+                db,
+                &env,
+                collection_ty,
+                class.generic_context(db)?.inferable_typevars(db),
+            )
+            .or_never(),
+    )
+}
+
+/// The final list solve can depend on the order of element bounds,
+/// including bounds used only on retry. Keep them local to speculation,
+/// so a stream of edits with unique literals does not retain these keys.
+#[derive(Eq, PartialEq, Hash)]
+struct ContextualList<'db> {
+    target: Type<'db>,
+    context: Type<'db>,
+    elements: Box<[Type<'db>]>,
+}
+
 /// An expression cache shared across builders during multi-inference.
 ///
 /// This provides a cheap way of reusing inference results without the overhead
@@ -13454,6 +13538,7 @@ struct ChainedBooleanResult<'db> {
 #[derive(Default)]
 struct ExpressionCache<'db> {
     entries: FxHashMap<ExpressionNodeKey, ExpressionCacheEntries<'db>>,
+    lists: FxHashMap<ContextualList<'db>, Type<'db>>,
 }
 
 impl<'db> ExpressionCache<'db> {

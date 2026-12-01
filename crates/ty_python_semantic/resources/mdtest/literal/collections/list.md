@@ -127,3 +127,18 @@ reveal_type(Foo().mylist)  # revealed: list[None | Unknown]
 ```py
 reveal_type([x for x in range(42)])  # revealed: list[int]
 ```
+
+## Sibling lists with the same union context
+
+Each list must infer its own elements, even when an earlier list supplied the same constraints. A
+failed attempt to narrow to either target must preserve the element types used for the retry.
+
+```py
+# error: [invalid-assignment] "Object of type `list[list[int | str] | list[bytes]]`"
+items: list[list[str] | list[bytes]] | tuple[()] = [
+    [reveal_type(1), "a"],  # revealed: Literal[1]
+    [reveal_type(1), "a"],  # revealed: Literal[1]
+    ["a", reveal_type(1)],  # revealed: Literal[1]
+    [b"ok"],
+]
+```
