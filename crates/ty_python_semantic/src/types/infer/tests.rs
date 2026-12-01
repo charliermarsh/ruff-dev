@@ -292,6 +292,60 @@ fn functional_class_fields_track_edits_to_their_definitions() -> anyhow::Result<
 }
 
 #[test]
+fn typed_dict_assignability_tracks_imported_field_edits() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    let main = "/src/main.py";
+    db.write_dedented(
+        "/src/source.py",
+        r#"
+        from typing import Literal, TypedDict
+
+        class Source(TypedDict):
+            child: "Source | None"
+            tag: Literal[1]
+        "#,
+    )?;
+    db.write_dedented(
+        main,
+        r#"
+        from source import Source
+        from fields import Target
+
+        def f(source: Source, target: Target): ...
+        "#,
+    )?;
+
+    for (field, expected) in [
+        ("tag: Literal[2]", false),
+        ("tag: Literal[1]", true),
+        ("key: NotRequired[int]", false),
+        ("key: ReadOnly[NotRequired[object]]", true),
+        ("tag: Literal[1]", true),
+    ] {
+        db.write_dedented(
+            "/src/fields.py",
+            &format!(
+                r#"
+                from typing_extensions import Literal, NotRequired, ReadOnly, TypedDict
+
+                class Target(TypedDict):
+                    child: ReadOnly["Target | None"]
+                    {field}
+                "#
+            ),
+        )?;
+        let source = get_symbol(&db, main, &["f"], "source").expect_type();
+        let target = get_symbol(&db, main, &["f"], "target").expect_type();
+        assert_eq!(
+            source.is_assignable_to(&db, &db.program_environment(), target),
+            expected,
+            "{field}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn compact_definition_types_omit_owner() -> anyhow::Result<()> {
     assert!(
         std::mem::size_of::<DefinitionTypes>()
