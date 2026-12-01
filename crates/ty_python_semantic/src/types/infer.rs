@@ -62,8 +62,8 @@ use crate::types::{
 };
 use crate::{Db, FxIndexSet};
 
-pub(super) use builder::MethodCall;
 use builder::TypeInferenceBuilder;
+pub(super) use builder::{MethodCall, nested_model_annotation};
 pub(super) use comparisons::{RichCompareOperator, UnsupportedComparisonError};
 use ty_python_core::definition::{Definition, DefinitionKind};
 use ty_python_core::expression::{Expression, ExpressionKind};

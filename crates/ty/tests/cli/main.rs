@@ -1110,3 +1110,84 @@ fn can_handle_large_binop_expressions() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Check reads of an imported field without checking any of the model files directly.
+#[test]
+fn read_inherited_pydantic_factory_field() -> anyhow::Result<()> {
+    let case = CliTest::with_files([
+        (
+            "deps/pydantic/__init__.pyi",
+            r#"
+            from .main import BaseModel as BaseModel
+            from .fields import Field as Field
+            "#,
+        ),
+        (
+            "deps/pydantic/main.pyi",
+            r#"
+            from typing import dataclass_transform
+            from .fields import Field
+            @dataclass_transform(kw_only_default=True, field_specifiers=(Field,))
+            class ModelMetaclass(type): ...
+            class BaseModel(metaclass=ModelMetaclass): ...
+            "#,
+        ),
+        (
+            "deps/pydantic/fields.pyi",
+            r#"
+            from typing import Callable, TypeVar
+            _T = TypeVar("_T")
+            def Field(*, default_factory: Callable[[], _T]) -> _T: ...
+            "#,
+        ),
+        ("defaults.py", "def count() -> int: return 0"),
+        (
+            "child.py",
+            r#"
+            from pydantic import BaseModel
+            from defaults import count
+            class Parent(BaseModel):
+                x: int = count()
+            class Child(Parent):
+                val: int = 0
+            "#,
+        ),
+        (
+            "model.py",
+            r#"
+            from pydantic import BaseModel, Field
+            from child import Child
+            class C(BaseModel):
+                item: Child = Field(default_factory=Child)
+            "#,
+        ),
+        (
+            "main.py",
+            r#"
+            from child import Child
+            from model import C
+            def check(c: C):
+                good: Child = c.item
+                number: int = c.item.val
+                text: str = c.item.val
+                bad: str = c.item
+            "#,
+        ),
+    ])?;
+    assert_cmd_snapshot!(case.command().env("TY_MAX_PARALLELISM", "1").args([
+        "--output-format=concise",
+        "--python-version", "3.12",
+        "--extra-search-path", "deps",
+        "main.py",
+    ]), @r#"
+    success: false
+    exit_code: 1
+    ----- stdout -----
+    main.py:7:17: error[invalid-assignment] Object of type `int` is not assignable to `str`
+    main.py:8:16: error[invalid-assignment] Object of type `Child` is not assignable to `str`
+    Found 2 diagnostics
+
+    ----- stderr -----
+    "#);
+    Ok(())
+}

@@ -642,6 +642,59 @@ impl<'a> MethodCall<'a> {
     }
 }
 
+#[salsa::tracked(returns(copy), cycle_result=|_, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+pub(in crate::types) fn nested_model_annotation<'db>(
+    db: &'db dyn Db,
+    definition: Definition<'db>,
+) -> Option<Type<'db>> {
+    let DefinitionKind::AnnotatedAssignment(assignment) = definition.kind(db) else {
+        return None;
+    };
+    let module = ruff_db::parsed::parsed_module(db, definition.python_file(db)).load(db);
+    let annotation = assignment.annotation(&module).as_name_expr()?;
+    let call = assignment.value(&module)?.as_call_expr()?;
+    let factory = call.arguments.find_keyword("default_factory")?;
+    if factory.value.as_name_expr()?.id != annotation.id
+        || !call.func.is_name_expr()
+        || !call.arguments.args.is_empty()
+        || call.arguments.keywords.iter().any(|arg| {
+            arg.arg.is_none() || (!std::ptr::eq(arg, factory) && !arg.value.is_literal_expr())
+        })
+    {
+        return None;
+    }
+
+    let env = ProgramEnvironment::from_definition(definition);
+    let mut builder = TypeInferenceBuilder::for_definition(db, &env, definition, &module);
+    let declared = builder.infer_annotated_assignment_annotation(assignment);
+    let callee = builder.infer_expression(&call.func, TypeContext::default());
+    let factory_type = builder.infer_expression(&factory.value, TypeContext::default());
+    if !builder.context.finish().is_empty()
+        || !declared.qualifiers().is_empty()
+        || !callee
+            .as_function_literal()?
+            .is_known(db, KnownFunction::PydanticField)
+    {
+        return None;
+    }
+
+    let ty = declared.inner_type()?;
+    let Type::NominalInstance(instance) = ty else {
+        return None;
+    };
+    let (class, None) = instance.class(db, &env).static_class_literal(db)? else {
+        return None;
+    };
+    if class.file(db) == definition.file(db)
+        || factory_type.as_class_literal()?.as_static()? != class
+        || !pydantic::is_model(db, class)
+        || !class.has_declarative_fields(db)
+    {
+        return None;
+    }
+    Some(ty)
+}
+
 /// Expected types for string completions are only read for files open in the editor.
 fn collects_expected_types(db: &dyn Db, file: File) -> bool {
     db.is_open_file(file)
