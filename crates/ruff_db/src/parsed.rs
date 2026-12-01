@@ -3,18 +3,21 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
+use ruff_python_ast::token::Tokens;
 use ruff_python_ast::{
     AnyRootNodeRef, HasNodeIndex, ModExpression, ModModule, NodeIndex, NodeIndexError,
-    PythonVersion, StringLiteral,
+    PythonVersion, StringLiteral, Suite,
 };
 use ruff_python_parser::{
-    ParseError, ParseErrorType, ParseOptions, Parsed, parse_cells_unchecked,
-    parse_string_annotation, parse_unchecked,
+    ParseError, ParseErrorType, ParseOptions, Parsed, UnsupportedSyntaxError,
+    parse_cells_unchecked, parse_string_annotation, parse_unchecked,
 };
 
 use crate::files::File;
 use crate::source::{read_source_text, source_text};
 use crate::{Db, PythonFile};
+
+mod token_storage;
 
 /// Returns the parsed AST of `file`, including its token stream.
 ///
@@ -246,13 +249,40 @@ impl ParsedModuleRef {
     pub fn get_by_index<'ast>(&'ast self, index: NodeIndex) -> AnyRootNodeRef<'ast> {
         self.indexed.get_by_index(index)
     }
-}
 
-impl std::ops::Deref for ParsedModuleRef {
-    type Target = Parsed<ModModule>;
+    /// Returns the indexed syntax tree.
+    pub fn syntax(&self) -> &ModModule {
+        &self.indexed.syntax
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.indexed.parsed
+    /// Returns the body of the indexed module.
+    pub fn suite(&self) -> &Suite {
+        &self.syntax().body
+    }
+
+    /// Returns the complete token stream, expanding it once on first use.
+    pub fn tokens(&self) -> &Tokens {
+        self.indexed.tokens.get()
+    }
+
+    /// Returns the syntax errors found during parsing.
+    pub fn errors(&self) -> &[ParseError] {
+        &self.indexed.errors
+    }
+
+    /// Returns syntax errors specific to the target Python version.
+    pub fn unsupported_syntax_errors(&self) -> &[UnsupportedSyntaxError] {
+        &self.indexed.unsupported_syntax_errors
+    }
+
+    /// Whether parsing found no errors, ignoring the target Python version.
+    pub fn has_valid_syntax(&self) -> bool {
+        self.errors().is_empty()
+    }
+
+    /// Whether any syntax is invalid or unsupported at the target Python version.
+    pub fn has_syntax_errors(&self) -> bool {
+        !self.has_valid_syntax() || !self.unsupported_syntax_errors().is_empty()
     }
 }
 
@@ -281,15 +311,19 @@ impl Drop for ParsedModuleGuard {
 mod indexed {
     use std::sync::Arc;
 
+    use super::token_storage::TokenStorage;
     use ruff_python_ast::visitor::source_order::*;
     use ruff_python_ast::*;
-    use ruff_python_parser::Parsed;
+    use ruff_python_parser::{ParseError, Parsed, UnsupportedSyntaxError};
 
     /// A wrapper around the AST that allows access to AST nodes by index.
     #[derive(Debug, get_size2::GetSize)]
     pub struct IndexedModule {
         index: IndexedNodes,
-        pub parsed: Parsed<ModModule>,
+        pub(super) syntax: ModModule,
+        pub(super) tokens: TokenStorage,
+        pub(super) errors: Vec<ParseError>,
+        pub(super) unsupported_syntax_errors: Vec<UnsupportedSyntaxError>,
     }
 
     /// Compact storage for the address and [`RootNodeKind`] of every indexed AST node.
@@ -622,8 +656,8 @@ mod indexed {
 
     impl IndexedModule {
         /// Create a new [`IndexedModule`] from the given AST.
-        pub fn new(mut parsed: Parsed<ModModule>) -> Arc<Self> {
-            parsed.compact_tokens();
+        pub fn new(parsed: Parsed<ModModule>) -> Arc<Self> {
+            let (syntax, tokens, errors, unsupported_syntax_errors) = parsed.into_parts();
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
@@ -632,11 +666,14 @@ mod indexed {
             };
 
             let mut inner = Arc::new(IndexedModule {
-                parsed,
+                syntax,
+                tokens: TokenStorage::new(tokens),
+                errors,
+                unsupported_syntax_errors,
                 index: IndexedNodes::default(),
             });
 
-            AnyNodeRef::from(inner.parsed.syntax()).visit_source_order(&mut visitor);
+            AnyNodeRef::from(&inner.syntax).visit_source_order(&mut visitor);
 
             let index = visitor
                 .nodes
@@ -955,7 +992,7 @@ class C[T](Base, metaclass=Meta):
                 max_index: MAX_REAL_INDEX,
                 overflowed: false,
             };
-            AnyNodeRef::from(indexed.parsed.syntax()).visit_source_order(&mut visitor);
+            AnyNodeRef::from(&indexed.syntax).visit_source_order(&mut visitor);
             let nodes = visitor
                 .nodes
                 .expect("test visitor should collect indexed nodes")
@@ -1117,8 +1154,9 @@ else:
     fn tokens_across_reparse_and_edit() -> crate::system::Result<()> {
         let mut db = TestDb::new();
         let path = "test.pyi";
-        let original = "def f(x: int, y: str) -> bool: ...\n";
-        let changed = "def f(x: bytes) -> None: ...  # type: ignore\n";
+        let original = "def f(x: int, y: str, z: bool = ..., *args: int) -> bool: ...\n";
+        let changed =
+            "def f(x: bytes, y: str, z: float = ..., *args: int) -> None: ...  # type: ignore\n";
         db.write_file(path, original)?;
         let file = system_path_to_file(&db, path).unwrap();
         let python_file = PythonFile::new(&db, file, PythonVersion::latest_ty());

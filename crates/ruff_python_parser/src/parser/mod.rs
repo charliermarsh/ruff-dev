@@ -24,7 +24,7 @@ use crate::string::InterpolatedStringKind;
 use crate::token_set::TokenSet;
 use crate::token_source::{TokenSource, TokenSourceCheckpoint};
 use crate::{Mode, ParseError, ParseErrorType, UnsupportedSyntaxErrorKind};
-use crate::{Parsed, TokenStorage, Tokens};
+use crate::{Parsed, Tokens};
 
 pub use crate::parser::options::ParseOptions;
 
@@ -245,7 +245,7 @@ impl<'src> Parser<'src> {
         if lex_errors.is_empty() {
             return Parsed {
                 syntax,
-                tokens: TokenStorage::Eager(Tokens::new(tokens)),
+                tokens: Tokens::new(tokens),
                 errors: parse_errors,
                 unsupported_syntax_errors: self.unsupported_syntax_errors,
             };
@@ -277,7 +277,7 @@ impl<'src> Parser<'src> {
 
         Parsed {
             syntax,
-            tokens: TokenStorage::Eager(Tokens::new(tokens)),
+            tokens: Tokens::new(tokens),
             errors: merged,
             unsupported_syntax_errors: self.unsupported_syntax_errors,
         }

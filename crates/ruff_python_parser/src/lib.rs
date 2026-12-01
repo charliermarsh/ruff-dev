@@ -70,7 +70,6 @@ pub use crate::error::{
 pub use crate::parser::ParseOptions;
 
 use crate::parser::Parser;
-use crate::token_storage::TokenStorage;
 
 use ruff_python_ast::token::{Token, TokenFlags, TokenKind, Tokens};
 use ruff_python_ast::{
@@ -86,7 +85,6 @@ pub mod semantic_errors;
 mod string;
 mod token_set;
 mod token_source;
-mod token_storage;
 pub mod typing;
 
 /// Parse a full Python module usually consisting of multiple lines.
@@ -354,7 +352,7 @@ pub fn parse_cells_unchecked(
             .expect("module options should parse into a module");
 
         body.extend(syntax.body);
-        tokens.extend(cell_tokens.into_tokens());
+        tokens.extend(cell_tokens);
         errors.extend(cell_errors);
         unsupported_syntax_errors.extend(cell_unsupported_syntax_errors);
 
@@ -386,7 +384,7 @@ pub fn parse_cells_unchecked(
             range: TextRange::up_to(source.text_len()),
             body,
         },
-        tokens: TokenStorage::Eager(Tokens::new(tokens)),
+        tokens: Tokens::new(tokens),
         errors,
         unsupported_syntax_errors,
     }
@@ -396,7 +394,7 @@ pub fn parse_cells_unchecked(
 #[derive(Debug, PartialEq, Clone, get_size2::GetSize)]
 pub struct Parsed<T> {
     syntax: T,
-    tokens: TokenStorage,
+    tokens: Tokens,
     errors: Vec<ParseError>,
     unsupported_syntax_errors: Vec<UnsupportedSyntaxError>,
 }
@@ -409,13 +407,7 @@ impl<T> Parsed<T> {
 
     /// Returns all the tokens for the parsed output.
     pub fn tokens(&self) -> &Tokens {
-        self.tokens.get()
-    }
-
-    /// Store the token stream compactly until it is first requested. This is
-    /// useful for long-lived syntax trees that are mainly accessed as ASTs.
-    pub fn compact_tokens(&mut self) {
-        self.tokens.compact();
+        &self.tokens
     }
 
     /// Returns a list of syntax errors found during parsing.
@@ -426,6 +418,16 @@ impl<T> Parsed<T> {
     /// Returns a list of version-related syntax errors found during parsing.
     pub fn unsupported_syntax_errors(&self) -> &[UnsupportedSyntaxError] {
         &self.unsupported_syntax_errors
+    }
+
+    /// Decompose a parse result so the caller can store the syntax and tokens separately.
+    pub fn into_parts(self) -> (T, Tokens, Vec<ParseError>, Vec<UnsupportedSyntaxError>) {
+        (
+            self.syntax,
+            self.tokens,
+            self.errors,
+            self.unsupported_syntax_errors,
+        )
     }
 
     /// Consumes the [`Parsed`] output and returns the contained syntax node.
