@@ -395,8 +395,24 @@ fn place_condition_definition_info<'db>(
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     expression: &ast::Expr,
-    mut expression_type: impl FnMut(&ast::Expr) -> Type<'db>,
+    expression_type: impl FnMut(&ast::Expr) -> Type<'db>,
 ) -> ConditionDefinitionInfo<'db> {
+    let (mut info, binding) = lookup_condition_bindings(db, file, expression, expression_type);
+    if let Some(definition) = binding {
+        info.merge(resolved_condition_definition_info(db, definition));
+    }
+    info
+}
+
+/// Return the final unconditional binding separately so following a chain of assignments
+/// doesn't keep the resolution procedure and its iterators on the stack for every link.
+#[inline(never)]
+fn lookup_condition_bindings<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    expression: &ast::Expr,
+    mut expression_type: impl FnMut(&ast::Expr) -> Type<'db>,
+) -> (ConditionDefinitionInfo<'db>, Option<Definition<'db>>) {
     let mut info = ConditionDefinitionInfo::default();
     let index = semantic_index(db, file);
     if let Some(scope) = index.try_expression_scope_id(expression)
@@ -427,6 +443,11 @@ fn place_condition_definition_info<'db>(
                     let definitely_bound = place_from_bindings(db, &env, bindings.clone())
                         .place
                         .is_definitely_bound();
+                    if definitely_bound
+                        && let Some(definition) = bindings.single_unconstrained_binding()
+                    {
+                        return (info, Some(definition));
+                    }
                     (
                         ConditionDefinitionInfo::from_bindings(db, bindings),
                         definitely_bound,
@@ -450,7 +471,7 @@ fn place_condition_definition_info<'db>(
             };
             info.merge(source_info);
             if definitely_bound {
-                return info;
+                return (info, None);
             }
         }
     }
@@ -463,7 +484,7 @@ fn place_condition_definition_info<'db>(
             attribute.attr.id.clone(),
         ));
     }
-    info
+    (info, None)
 }
 
 /// The information needed for condition exemptions and annotation hints.

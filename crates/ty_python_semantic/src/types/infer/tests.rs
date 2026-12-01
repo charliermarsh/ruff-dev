@@ -888,6 +888,49 @@ fn redundant_condition_lookup_does_not_reenter_scope_inference() -> anyhow::Resu
     Ok(())
 }
 
+#[test]
+fn condition_aliases_track_changes_to_imported_guards() -> anyhow::Result<()> {
+    let registry = crate::default_lint_registry();
+    let mut rules = RuleSelection::from_registry(registry);
+    rules.enable(
+        registry.get("redundant-condition-strict")?,
+        Severity::Warning,
+        LintSource::File,
+    );
+    let mut db = TestDbBuilder::new()
+        .with_python_version(PythonVersion::PY312)
+        .with_rule_selection(rules)
+        .build()?;
+    db.write_dedented(
+        "/src/main.py",
+        r#"
+        from flags import source
+
+        first = source
+        second = first
+        if second:
+            pass
+        "#,
+    )?;
+    let file = system_path_to_file(&db, "/src/main.py")?;
+
+    // Both expressions infer Literal[True]. Only the version check exempts the condition.
+    let warning = DiagnosticId::lint("redundant-condition-strict");
+    for (value, expected) in [
+        ("True", Some(warning)),
+        ("sys.version_info >= (3, 10)", None),
+        ("True", Some(warning)),
+    ] {
+        db.write_file("/src/flags.py", format!("import sys\nsource = {value}\n"))?;
+        let diagnostics = check_types(&db, program_file(&db, file));
+        assert!(
+            diagnostics.iter().map(Diagnostic::id).eq(expected),
+            "{diagnostics:#?}"
+        );
+    }
+    Ok(())
+}
+
 /// Repeated conditions share cached definition and reachability summaries. Reassigned names need
 /// different definitions at each read, but share the index of their original assignment guards.
 /// Rebuilding that index for every condition would make these examples quadratic even if their

@@ -1185,9 +1185,30 @@ mod tests {
 
     use crate::db::tests::setup_db;
     use crate::place::global_symbol;
-    use crate::types::{DynamicType, Parameter, Parameters, SpecialFormType, Type};
+    use crate::types::{DynamicType, Parameter, Parameters, Signature, SpecialFormType, Type};
 
     use super::{CollectedTypes, DynamicContentMode, dynamic_content, dynamic_content_impl};
+
+    #[test]
+    fn nested_callable_return_types() {
+        let db = setup_db();
+        let env = db.program_environment();
+        let callback = |ty| Type::single_callable(&db, Signature::new(Parameters::empty(), ty));
+        let mut ty = Type::single_callable(
+            &db,
+            Signature::new(
+                Parameters::standard([Parameter::positional_only(None)
+                    .with_annotated_type(Type::Dynamic(DynamicType::Any))]),
+                callback(Type::object()),
+            ),
+        );
+        for _ in 0..1024 {
+            ty = callback(ty);
+        }
+
+        assert!(!dynamic_content(&db, &env, ty).is_absent());
+        assert!(dynamic_content_impl(&db, &env, ty, DynamicContentMode::NonAny).is_absent());
+    }
 
     #[test]
     fn fully_static_paramspec_value_has_no_dynamic_content() {
