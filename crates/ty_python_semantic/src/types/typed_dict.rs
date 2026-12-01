@@ -731,6 +731,8 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         source: TypedDictType<'db>,
         target: TypedDictType<'db>,
     ) -> ConstraintSet<'db, 'c> {
+        const MAX_PREFLIGHT_FIELDS: usize = 32;
+
         if let TypedDictType::Synthesized(synthesized_target) = target
             && synthesized_target.is_patch(db)
         {
@@ -845,6 +847,41 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         let target_items = target.items(db);
         let source_openness = source.openness(db);
         let target_openness = target.openness(db);
+
+        // A field can refer back to an entire union of TypedDicts. Look for a
+        // conflicting key or literal after such a field before recursing into it.
+        // Skip wide targets to bound speculative work on early mismatches,
+        // and preserve the usual traversal when reporting an error.
+        if target_items.len() <= MAX_PREFLIGHT_FIELDS
+            && target_items.len() <= source_items.len()
+            && source_openness.explicit_extra_items().is_none()
+            && !self.is_context_collection_enabled()
+        {
+            let mut seen_union = false;
+            for (name, field) in target_items {
+                if !seen_union {
+                    seen_union = field.declared_ty.is_union();
+                    continue;
+                }
+
+                let Some(other) = source_items.get(name.as_str()) else {
+                    // Only optional read-only keys may be missing here.
+                    if field.is_required() || !field.is_read_only() {
+                        return self.never();
+                    }
+                    continue;
+                };
+                // String literals also satisfy the broader LiteralString type.
+                if let (Type::LiteralValue(left), Type::LiteralValue(right)) =
+                    (other.declared_ty, field.declared_ty)
+                    && left.kind() != right.kind()
+                    && !(left.is_string() && right.is_literal_string())
+                {
+                    return self.never();
+                }
+            }
+        }
+
         // Many rules violations short-circuit with "never", but asking whether one field is
         // [relation] to/of another can produce more complicated constraints, and we collect those.
         let mut result = self.always();
