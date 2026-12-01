@@ -41,8 +41,8 @@ pub(crate) use self::diagnostic::TypeCheckDiagnostics;
 pub(crate) use self::diagnostic::register_lints;
 pub use self::diagnostic::{UNDEFINED_REVEAL, UNRESOLVED_REFERENCE};
 pub(crate) use self::infer::{
-    InferredDeclaration, TypeContext, infer_complete_scope_types, infer_deferred_types,
-    infer_definition_types, infer_expression_type, infer_expression_types,
+    InferredDeclaration, TypeContext, guarded_callee_type, infer_complete_scope_types,
+    infer_deferred_types, infer_definition_types, infer_expression_type, infer_expression_types,
     infer_predicate_truthiness, infer_same_file_expression_type, infer_scope_types,
     is_discarded_dict_key_assignment, original_class_type,
 };
@@ -13116,25 +13116,22 @@ impl<'db> ModuleMemberLookup<'db> {
         Place::Undefined.into()
     }
 
-    /// Looks up a module member while preserving failed module-level `__getattr__` calls.
-    ///
-    /// The failed call and its recovery type are retained so direct attribute access and `from`
-    /// imports can report the error after resolving lookup precedence.
-    fn static_member(
+    /// Members that take precedence over a module's own globals.
+    fn overriding_member(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         name: &str,
-    ) -> MemberLookupResult<'db> {
-        let module = self.module;
+    ) -> Option<PlaceAndQualifiers<'db>> {
         // `__dict__` is a very special member that is never overridden by module globals;
         // we should always look it up directly as an attribute on `types.ModuleType`,
         // never in the global scope of the module.
         if name == "__dict__" {
-            return KnownClass::ModuleType
-                .to_instance(db, env)
-                .member(db, env, "__dict__")
-                .into();
+            return Some(
+                KnownClass::ModuleType
+                    .to_instance(db, env)
+                    .member(db, env, "__dict__"),
+            );
         }
 
         // If the file that originally imported the module has also imported a submodule
@@ -13146,8 +13143,37 @@ impl<'db> ModuleMemberLookup<'db> {
         // the parent module's `__init__.py` file being evaluated. That said, we have
         // chosen to always have the submodule take priority. (This matches pyright's
         // current behavior, but is the opposite of mypy's current behavior.)
-        if let Some(submodule) = self.resolve_submodule(db, name) {
-            return Place::bound(submodule).into();
+        self.resolve_submodule(db, name)
+            .map(|ty| Place::bound(ty).into())
+    }
+
+    fn guarded_member_type(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        name: &Name,
+    ) -> Option<Type<'db>> {
+        // Known modules can override the type of a global (e.g. sys.platform).
+        if self.module.known(db).is_some() || self.overriding_member(db, env, name).is_some() {
+            return None;
+        }
+        let file = ProgramFile::new(db, self.module.file(db)?, env.program(db));
+        crate::place::guarded_symbol_type(db, file, name.clone())
+    }
+
+    /// Looks up a module member while preserving failed module-level `__getattr__` calls.
+    ///
+    /// The failed call and its recovery type are retained so direct attribute access and `from`
+    /// imports can report the error after resolving lookup precedence.
+    fn static_member(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        name: &str,
+    ) -> MemberLookupResult<'db> {
+        let module = self.module;
+        if let Some(member) = self.overriding_member(db, env, name) {
+            return member.into();
         }
 
         let file = module

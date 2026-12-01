@@ -102,7 +102,8 @@ impl ScopedReachabilityConstraintId {
     pub const ALWAYS_FALSE: ScopedReachabilityConstraintId =
         ScopedReachabilityConstraintId(0xffff_fffd);
 
-    pub(crate) fn is_terminal(self) -> bool {
+    /// Whether this constraint has a fixed value without evaluating any predicates.
+    pub fn is_terminal(self) -> bool {
         self.0 >= SMALLEST_TERMINAL.0
     }
 

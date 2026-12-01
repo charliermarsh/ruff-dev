@@ -1250,6 +1250,68 @@ if other_flag:
 reveal_type(continuing_value)  # revealed: Literal[1, "reachable"]
 ```
 
+### Narrowing an imported function
+
+A caller can narrow an imported function to a callable that never returns, even when the original
+function has no return annotation.
+
+```py
+import sys
+from typing import Callable, NoReturn, TypeGuard
+from provider import callback
+
+def is_exit(fn: object) -> TypeGuard[Callable[[], NoReturn]]:
+    return fn is sys.exit
+
+value = 1
+if is_exit(callback):
+    value = "unreachable"
+    callback()
+
+reveal_type(value)  # revealed: Literal[1]
+```
+
+`provider.py`:
+
+```py
+print("initializing")
+
+def callback():
+    pass
+```
+
+### Calling a module attribute whose type contains an alias
+
+Reading `provider.stop` expands the alias for `Never`, leaving only the callable. The call therefore
+terminates the branch.
+
+```toml
+[environment]
+python-version = "3.12"
+```
+
+```py
+import provider
+
+value = 1
+if bool(input()):
+    value = "unreachable"
+    provider.stop()
+
+reveal_type(value)  # revealed: Literal[1]
+```
+
+`provider.py`:
+
+```py
+import sys
+from typing import Callable, Never
+
+type Bottom = Never
+print("initializing")
+stop: Callable[[], Never] | Bottom = sys.exit
+```
+
 ### Calls with no applicable bound overloads
 
 A bound method with no applicable overloads is invalid, but its call can still return at runtime. It
