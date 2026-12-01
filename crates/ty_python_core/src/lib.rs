@@ -81,6 +81,7 @@ pub fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> SemanticI
 
     let module = parsed_module(db, file.python_file(db)).load(db);
 
+    module.mark_referenced();
     SemanticIndexBuilder::new(db, file, &module).build()
 }
 

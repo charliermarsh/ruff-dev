@@ -1,5 +1,6 @@
 use std::fmt::Formatter;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -139,12 +140,20 @@ impl ParsedModule {
         let parsed = match self.inner.load_full() {
             Some(parsed) => parsed,
             None => {
-                // Re-parse the file.
-                let parsed = indexed::IndexedModule::new(parsed_module_impl(
-                    db,
-                    self.file,
-                    self.python_version,
-                ));
+                let reparse = || {
+                    indexed::IndexedModule::new(parsed_module_impl(
+                        db,
+                        self.file,
+                        self.python_version,
+                    ))
+                };
+                // A later importer may have less stack available than the first.
+                // Even shallow trees can have deeply nested parentheses.
+                let parsed = if db.files().is_frozen() {
+                    ruff_python_parser::with_ast_stack(crate::STACK_SIZE, reparse)
+                } else {
+                    reparse()
+                };
                 tracing::debug!(
                     "File `{}` was reparsed after being collected in the current Salsa revision",
                     self.file.path(db)
@@ -178,6 +187,22 @@ impl ParsedModule {
         ParsedModuleGuard {
             module: self.load(db),
             clear_on_drop: (!db.system().is_file_open(self.file.path(db))).then(|| self.clone()),
+        }
+    }
+
+    /// Release a short-lived parse if no other reader or semantic index needs it.
+    ///
+    /// The cache and the caller should be the only owners. Another reader may
+    /// race this check and retain its own reference. Never detach a newer tree.
+    pub fn clear_if_unused(&self, module: &ParsedModuleRef) {
+        let tree = &module.indexed;
+        if ruff_python_parser::STACK_GROWTH_ENABLED
+            && !tree.referenced.load(Ordering::Relaxed)
+            && tree.parsed.has_no_syntax_errors()
+            && ruff_python_parser::with_ast_stack(crate::STACK_SIZE, || tree.is_shallow())
+            && Arc::strong_count(tree) == 2
+        {
+            self.inner.compare_and_swap(tree, None);
         }
     }
 
@@ -237,6 +262,12 @@ impl ParsedModuleRef {
         self.python_version
     }
 
+    /// Record that a semantic index may refer back to nodes from this tree.
+    /// This is only a cache hint. Node indices survive a reparse.
+    pub fn mark_referenced(&self) {
+        self.indexed.referenced.store(true, Ordering::Relaxed);
+    }
+
     /// Number of indexed nodes in the root AST.
     pub fn node_count(&self) -> usize {
         self.indexed.node_count()
@@ -280,6 +311,7 @@ impl Drop for ParsedModuleGuard {
 
 mod indexed {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use ruff_python_ast::visitor::source_order::*;
     use ruff_python_ast::*;
@@ -289,6 +321,7 @@ mod indexed {
     #[derive(Debug, get_size2::GetSize)]
     pub struct IndexedModule {
         index: IndexedNodes,
+        pub(super) referenced: AtomicBool,
         pub parsed: Parsed<ModModule>,
     }
 
@@ -620,7 +653,37 @@ mod indexed {
         Ok(())
     }
 
+    // The last reader may drop the tree from far down a chain of imports.
+    // Bound this traversal too, and only do it for potential eviction candidates.
+    #[derive(Default)]
+    struct DepthCheck {
+        depth: usize,
+        too_deep: bool,
+    }
+
+    impl<'a> SourceOrderVisitor<'a> for DepthCheck {
+        fn enter_node(&mut self, _node: AnyNodeRef<'a>) -> TraversalSignal {
+            self.depth += 1;
+            self.too_deep |= self.depth > 64;
+            if self.too_deep {
+                TraversalSignal::Skip
+            } else {
+                TraversalSignal::Traverse
+            }
+        }
+
+        fn leave_node(&mut self, _node: AnyNodeRef<'a>) {
+            self.depth -= 1;
+        }
+    }
+
     impl IndexedModule {
+        pub(super) fn is_shallow(&self) -> bool {
+            let mut visitor = DepthCheck::default();
+            AnyNodeRef::from(self.parsed.syntax()).visit_source_order(&mut visitor);
+            !visitor.too_deep
+        }
+
         /// Create a new [`IndexedModule`] from the given AST.
         pub fn new(parsed: Parsed<ModModule>) -> Arc<Self> {
             let mut visitor = Visitor {
@@ -633,6 +696,7 @@ mod indexed {
             let mut inner = Arc::new(IndexedModule {
                 parsed,
                 index: IndexedNodes::default(),
+                referenced: AtomicBool::new(false),
             });
 
             AnyNodeRef::from(inner.parsed.syntax()).visit_source_order(&mut visitor);

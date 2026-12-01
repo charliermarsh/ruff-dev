@@ -87,6 +87,27 @@ mod token_set;
 mod token_source;
 pub mod typing;
 
+/// Whether a recursive parser invocation can move to a fresh stack.
+pub const STACK_GROWTH_ENABLED: bool = cfg!(feature = "stacker");
+
+/// Reserves stack for a parse followed by recursive operations on its AST.
+///
+/// The parser checks its own stack usage, but a caller that immediately walks
+/// or drops the tree can itself run low on stack deep in an import chain.
+/// When less than half the caller's usual stack is available, run the whole
+/// operation on a fresh stack of the requested size.
+pub fn with_ast_stack<R>(stack_size: usize, operation: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "stacker")]
+    {
+        stacker::maybe_grow(stack_size / 2, stack_size, operation)
+    }
+    #[cfg(not(feature = "stacker"))]
+    {
+        let _ = stack_size;
+        operation()
+    }
+}
+
 /// Parse a full Python module usually consisting of multiple lines.
 ///
 /// This is a convenience function that can be used to parse a full Python program without having to

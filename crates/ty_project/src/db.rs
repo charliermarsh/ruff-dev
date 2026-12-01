@@ -964,13 +964,19 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+
+    use get_size2::GetSize;
     use ruff_db::Db as _;
     use ruff_db::files::{FileRootKind, system_path_to_file};
+    use ruff_db::parsed::parsed_module;
     use ruff_db::system::{DbWithWritableSystem as _, SystemPathBuf, TestSystem};
     use ruff_db::testing::assert_function_query_was_not_run_by_name;
     use ruff_python_trivia::textwrap::dedent;
     use salsa::plumbing::current_revision;
     use ty_module_resolver::list_modules;
+    use ty_python_core::semantic_index;
+    use ty_python_core::static_dunder_all::static_dunder_all;
     use ty_python_semantic::Db as _;
 
     use crate::db::testing::TestDb;
@@ -1093,6 +1099,64 @@ mod tests {
             assert_function_query_was_not_run_by_name(&db, query, None, &events);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn wildcard_exports_keep_shared_trees() -> anyhow::Result<()> {
+        let system = TestSystem::default();
+        let project = SystemPathBuf::from("/project");
+        let deep = format!("__all__ = ['a']\na = 1{}", " + 1".repeat(100));
+        let literal = "__all__ = ['a']\na = 1";
+        system.memory_file_system().write_files_all([
+            ("/project/checked.py", literal),
+            ("/external/shared.py", literal),
+            ("/external/indexed.py", literal),
+            ("/external/dep.pyi", literal),
+            ("/external/deep.py", &deep),
+            ("/external/invalid.py", "__all__ = ['a']\na = "),
+        ])?;
+        let metadata = ProjectMetadata::discover(&project, &system)?;
+        let mut db = ProjectDatabase::fallible(metadata, system)?;
+        db.freeze();
+
+        for path in [
+            "/project/checked.py",
+            "/external/indexed.py",
+            "/external/dep.pyi",
+            "/external/deep.py",
+            "/external/invalid.py",
+        ] {
+            let file = system_path_to_file(&db, path)?;
+            let program_file = super::program_file(&db, file);
+            if path == "/external/indexed.py" {
+                semantic_index(&db, program_file);
+            }
+            let parsed = parsed_module(&db, program_file.python_file(&db));
+            let before = parsed.get_heap_size();
+            assert!(static_dunder_all(&db, program_file).is_some(), "{path}");
+            assert_eq!(before, parsed.get_heap_size(), "{path}");
+        }
+
+        let file = system_path_to_file(&db, "/external/shared.py")?;
+        let program_file = super::program_file(&db, file);
+        let parsed = parsed_module(&db, program_file.python_file(&db));
+        let reader = parsed.load(&db);
+        let barrier = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                barrier.wait();
+                drop(reader);
+            });
+            let before = parsed.get_heap_size();
+            barrier.wait();
+            let names = static_dunder_all(&db, program_file);
+            barrier.wait();
+            assert!(names.is_some());
+            assert_eq!(parsed.get_heap_size(), before);
+        });
         Ok(())
     }
 
