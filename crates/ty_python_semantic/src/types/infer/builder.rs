@@ -8531,15 +8531,28 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             LazyCell::new(|| Type::instance(db, env, class.identity_specialization(db)));
         let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
 
-        // Remove any union elements of that are unrelated to the collection type.
-        //
-        // For example, we only want the `list[int]` from `annotation: list[int] | None` if
-        // `collection_ty` is `list`.
+        // If no individual union member fits a collection literal, we retry with the whole
+        // union. Sibling literals of the same class can share the result of filtering out
+        // disjoint members, even when we infer different element types for each literal.
         let tcx = tcx.map(|annotation| {
-            let collection_ty = collection_class.to_instance(db, env);
-            annotation
-                .discard_disjoint_union_elements(db, env, collection_ty, inferable)
-                .or_never()
+            let filter = || {
+                let collection_ty = collection_class.to_instance(db, env);
+                annotation
+                    .discard_disjoint_union_elements(db, env, collection_ty, inferable)
+                    .or_never()
+            };
+
+            if annotation.is_union()
+                && let Some(cache) = &self.expression_cache
+            {
+                *cache
+                    .borrow_mut()
+                    .collection_contexts
+                    .entry((collection_class, annotation))
+                    .or_insert_with(filter)
+            } else {
+                filter()
+            }
         });
 
         // Collect type constraints from the declared element types.
@@ -13454,6 +13467,7 @@ struct ChainedBooleanResult<'db> {
 #[derive(Default)]
 struct ExpressionCache<'db> {
     entries: FxHashMap<ExpressionNodeKey, ExpressionCacheEntries<'db>>,
+    collection_contexts: FxHashMap<(KnownClass, Type<'db>), Type<'db>>,
 }
 
 impl<'db> ExpressionCache<'db> {
