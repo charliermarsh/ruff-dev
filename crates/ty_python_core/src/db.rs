@@ -9,6 +9,13 @@ use crate::program::{Program, ProgramSettings};
 pub trait Db: ModuleResolverDb {
     /// Returns `true` if the file should be checked.
     fn should_check_file(&self, file: File) -> bool;
+
+    /// Whether the database is dedicated to a single diagnostics run. Such a
+    /// database never serves semantic queries on inactive bundled stub code.
+    /// This property must remain fixed for the lifetime of the database.
+    fn diagnostics_only(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]

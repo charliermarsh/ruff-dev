@@ -243,6 +243,14 @@ impl ConditionFlowSnapshot {
     }
 }
 
+/// Files checked for diagnostics need the full syntax checker. Only a
+/// dependency can use the bundled platform to skip inactive branches.
+enum FileMode<'db> {
+    Checked(SemanticSyntaxChecker),
+    FoldableStub(&'db PythonPlatform),
+    Dependency,
+}
+
 pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     // Builder state
     db: &'db dyn Db,
@@ -278,8 +286,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     resolver_environment: ResolverEnvironment<'db>,
     python_version: PythonVersion,
     source_text: OnceCell<SourceText>,
-    /// Present when the file is checked for diagnostics.
-    semantic_checker: Option<SemanticSyntaxChecker>,
+    mode: FileMode<'db>,
     /// Whether the current statement is inside a `try` statement, including its `except`, `else`,
     /// and `finally` suites. Used for semantic syntax checks independently of handler activity.
     in_try_statement: bool,
@@ -316,7 +323,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     eager_snapshots: Vec<(EnclosingSnapshotKey, ScopedEnclosingSnapshotId)>,
     /// A reassignment can update lazy snapshots of the same name in several nested scopes.
     lazy_snapshots: FxHashMap<Name, Vec<(EnclosingSnapshotKey, ScopedEnclosingSnapshotId)>>,
-    /// Errors collected by the `semantic_checker`.
+    /// Errors collected by the semantic syntax checker.
     semantic_syntax_errors: RefCell<Vec<SemanticSyntaxError>>,
 
     /// Maps alias variable names to their narrowing expressions (same-scope only).
@@ -377,9 +384,13 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             resolver_environment: file.resolver_environment(db),
             python_version: file.python_version(db),
             source_text: OnceCell::new(),
-            semantic_checker: db
-                .should_check_file(source_file)
-                .then(SemanticSyntaxChecker::default),
+            mode: if db.should_check_file(source_file) {
+                FileMode::Checked(SemanticSyntaxChecker::default())
+            } else if let Some(platform) = file.stub_platform(db) {
+                FileMode::FoldableStub(platform)
+            } else {
+                FileMode::Dependency
+            },
             in_try_statement: false,
             semantic_syntax_errors: RefCell::default(),
             narrowing_aliases: NarrowingAliases::default(),
@@ -2301,7 +2312,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     /// `lambda` needs its own entry. This field is temporary visitor state; only the recorded
     /// expression node IDs are retained in the semantic index.
     fn visit_boolean_test(&mut self, test: &'ast ast::Expr, context: ExpressionContext) {
-        if self.semantic_checker.is_none() {
+        if !matches!(self.mode, FileMode::Checked(_)) {
             self.visit_expr_with_context(test, context);
             return;
         }
@@ -3361,7 +3372,13 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
     pub(super) fn build(mut self) -> SemanticIndex<'db> {
         self.visit_body(self.module.suite());
+        self.finish()
+    }
 
+    // Indexing an imported module can start deep in type inference. Keep the temporary
+    // storage used to finalize the index off the stack during recursive AST traversal.
+    #[inline(never)]
+    fn finish(mut self) -> SemanticIndex<'db> {
         // Pop the root scope
         self.pop_scope();
         let enclosing_snapshots = self.finish_enclosing_snapshots();
@@ -3442,10 +3459,10 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     }
 
     fn with_semantic_checker(&mut self, f: impl FnOnce(&mut SemanticSyntaxChecker, &Self)) {
-        if let Some(checker) = &mut self.semantic_checker {
+        if let FileMode::Checked(checker) = &mut self.mode {
             let mut checker = std::mem::take(checker);
             f(&mut checker, self);
-            self.semantic_checker = Some(checker);
+            self.mode = FileMode::Checked(checker);
         }
     }
 
@@ -3866,6 +3883,139 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
             self.condition_flow_snapshots_by_node
                 .insert(bool_op_key, ConditionFlowSnapshots { truthy, falsy });
+        }
+    }
+
+    /// A bundled stub often describes multiple versions of a class or function.
+    /// If the environment determines the entire branch, index it as straight-line
+    /// code. Collect names in the other branches for diagnostics about unavailable
+    /// members, including those behind a second configuration check.
+    #[inline(never)]
+    fn visit_stub_condition(&mut self, node: &'ast ast::StmtIf) -> Option<()> {
+        let FileMode::FoldableStub(platform) = self.mode else {
+            return None;
+        };
+        if self.in_try_statement {
+            return None;
+        }
+
+        let mut inactive = SmallVec::new();
+        let mut selected = None;
+        let branches = std::iter::once((Some(node.test.as_ref()), node.body.as_slice())).chain(
+            node.elif_else_clauses
+                .iter()
+                .map(|clause| (clause.test.as_ref(), clause.body.as_slice())),
+        );
+        for (test, body) in branches {
+            let take = match test {
+                Some(test) => stub_condition(test, self.python_version, platform)?,
+                None => true,
+            };
+            if take && selected.is_none() {
+                selected = Some((inactive.len(), body));
+            } else {
+                self.collect_inactive_names(body, &mut inactive, platform)?;
+            }
+        }
+
+        // Delay all mutations until we know every branch is supported. Replay
+        // declarations in source order so reassignments see the same symbols.
+        let in_type_checking_block = self.in_type_checking_block;
+        self.current_use_def_map_mut()
+            .record_range_reachability(node.range(), in_type_checking_block);
+        let (split, body) = selected.unwrap_or((inactive.len(), &[]));
+        let (before, after) = inactive.split_at(split);
+        self.record_inactive_names(before);
+        self.visit_body(body);
+        self.record_inactive_names(after);
+        Some(())
+    }
+
+    fn collect_inactive_names(
+        &self,
+        body: &'ast [ast::Stmt],
+        names: &mut SmallVec<[(&'ast Name, &'ast ast::Stmt); 4]>,
+        platform: &PythonPlatform,
+    ) -> Option<()> {
+        for stmt in body {
+            let name = match stmt {
+                ast::Stmt::If(node) => {
+                    stub_condition(&node.test, self.python_version, platform)?;
+                    self.collect_inactive_names(&node.body, names, platform)?;
+                    for clause in &node.elif_else_clauses {
+                        if let Some(test) = &clause.test {
+                            stub_condition(test, self.python_version, platform)?;
+                        }
+                        self.collect_inactive_names(&clause.body, names, platform)?;
+                    }
+                    continue;
+                }
+                ast::Stmt::FunctionDef(function) => &function.name.id,
+                ast::Stmt::ClassDef(class) => &class.name.id,
+                ast::Stmt::AnnAssign(assignment) => &assignment.target.as_name_expr()?.id,
+                ast::Stmt::TypeAlias(alias) => &alias.name.as_name_expr()?.id,
+                ast::Stmt::Assign(assignment) if let [target] = assignment.targets.as_slice() => {
+                    &target.as_name_expr()?.id
+                }
+                ast::Stmt::AugAssign(assignment)
+                    if assignment.op.is_add()
+                        && let Some(name) = assignment.target.as_name_expr()
+                        && name.id == "__all__" =>
+                {
+                    &name.id
+                }
+                ast::Stmt::Import(import) => {
+                    for alias in &import.names {
+                        if alias.name.id.contains('.') {
+                            return None;
+                        }
+                        names.push((&alias.asname.as_ref().unwrap_or(&alias.name).id, stmt));
+                    }
+                    continue;
+                }
+                // An import from a package's own submodule can introduce a
+                // second binding for that submodule. Simple absolute names
+                // and `from . import name` cannot do that.
+                ast::Stmt::ImportFrom(import)
+                    if !import.is_future_import(self.python_version())
+                        && (import.module.is_none()
+                            || (import.level == 0
+                                && (!import.module.as_deref()?.contains('.')
+                                    || !self.file.file(self.db).is_package(self.db)))) =>
+                {
+                    for alias in &import.names {
+                        if alias.name.id == "*" {
+                            return None;
+                        }
+                        names.push((&alias.asname.as_ref().unwrap_or(&alias.name).id, stmt));
+                    }
+                    continue;
+                }
+                ast::Stmt::Expr(expr) if expr.value.is_string_literal_expr() => continue,
+                ast::Stmt::Pass(_) => continue,
+                _ => return None,
+            };
+            names.push((name, stmt));
+        }
+        Some(())
+    }
+
+    fn record_inactive_names(&mut self, names: &[(&Name, &ast::Stmt)]) {
+        for &(name, stmt) in names {
+            let symbol = self.add_symbol(name.clone());
+            if matches!(
+                stmt,
+                ast::Stmt::FunctionDef(_)
+                    | ast::Stmt::ClassDef(_)
+                    | ast::Stmt::AnnAssign(_)
+                    | ast::Stmt::TypeAlias(_)
+            ) {
+                self.mark_place_declared(symbol.into());
+            }
+            self.mark_place_bound(symbol.into());
+            if matches!(stmt, ast::Stmt::FunctionDef(_) | ast::Stmt::AugAssign(_)) {
+                self.mark_symbol_used(symbol);
+            }
         }
     }
 
@@ -5590,7 +5740,13 @@ impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
 
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {
         self.push_statement(CurrentStatement::new(stmt));
-        self.visit_stmt_impl(stmt);
+        // Dispatch before entering the general visitor so a nested guard
+        // never keeps both visitor frames on the stack.
+        let folded = self.source_type.is_stub()
+            && matches!(stmt, ast::Stmt::If(node) if self.visit_stub_condition(node).is_some());
+        if !folded {
+            self.visit_stmt_impl(stmt);
+        }
         let current_statement = self.pop_statement();
 
         if current_statement.lambda_expressions.is_empty()
@@ -5934,7 +6090,7 @@ impl SemanticSyntaxContext for SemanticIndexBuilder<'_, '_> {
             return;
         }
 
-        if self.semantic_checker.is_some() {
+        if matches!(self.mode, FileMode::Checked(_)) {
             self.semantic_syntax_errors.borrow_mut().push(error);
         }
     }
@@ -6199,6 +6355,29 @@ fn literal_iterable_truthiness(expr: &ast::Expr) -> Truthiness {
         | ast::Expr::BytesLiteral(_) => Truthiness::from_expr(expr, |_| false),
         _ => Truthiness::Unknown,
     }
+}
+
+pub(super) fn stub_condition(
+    test: &ast::Expr,
+    version: PythonVersion,
+    platform: &PythonPlatform,
+) -> Option<bool> {
+    let check = |operand| environment_check(operand, version, platform);
+    let ast::Expr::BoolOp(operation) = test else {
+        return check(test);
+    };
+
+    // Require every comparison to be understood even if an earlier one
+    // short-circuits. An unknown operand may have side effects.
+    let and = operation.op == ast::BoolOp::And;
+    operation.values.iter().try_fold(and, |result, operand| {
+        let value = check(operand)?;
+        Some(if and {
+            result && value
+        } else {
+            result || value
+        })
+    })
 }
 
 /// Resolve common version and platform guards before building constraints for both branches.

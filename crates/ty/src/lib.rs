@@ -194,7 +194,20 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         project_metadata.apply_uv_workspace(&system, workspace)?;
     }
 
-    let mut db = ProjectDatabase::fallible(project_metadata, system)?;
+    // A one-shot check never mutates these heavily read inputs, so freezing them avoids recording
+    // unnecessary Salsa dependencies. Baseline updates write the output only after checking and
+    // never feed it back to the database. Watch mode updates inputs incrementally, fix modes apply
+    // source-text overrides, and memory reports measure the database without this optimization, so
+    // they must keep the inputs mutable.
+    let freeze_inputs = match mode {
+        MainLoopMode::Check | MainLoopMode::UpdateBaseline => !watch && memory_report.is_none(),
+        MainLoopMode::Fix(_) => false,
+    };
+    let mut db = if freeze_inputs {
+        ProjectDatabase::for_diagnostics(project_metadata, system)?
+    } else {
+        ProjectDatabase::fallible(project_metadata, system)?
+    };
     let project = db.project();
 
     if matches!(mode, MainLoopMode::UpdateBaseline) && project.settings(&db).baseline().is_none() {
@@ -219,15 +232,6 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
     // The CLI never opens files, so this is safe even where the freeze below isn't
     db.freeze_open_files();
 
-    // A one-shot check never mutates these heavily read inputs, so freezing them avoids recording
-    // unnecessary Salsa dependencies. Baseline updates write the output only after checking and
-    // never feed it back to the database. Watch mode updates inputs incrementally, fix modes apply
-    // source-text overrides, and memory reports measure the database without this optimization, so
-    // they must keep the inputs mutable.
-    let freeze_inputs = match mode {
-        MainLoopMode::Check | MainLoopMode::UpdateBaseline => !watch && memory_report.is_none(),
-        MainLoopMode::Fix(_) => false,
-    };
     if freeze_inputs {
         db.freeze();
     }
