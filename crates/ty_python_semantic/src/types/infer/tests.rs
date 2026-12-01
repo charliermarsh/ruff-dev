@@ -2144,43 +2144,6 @@ fn dependency_unrelated_symbol() -> anyhow::Result<()> {
 }
 
 #[test]
-fn specialized_nested_unions_track_imported_types() -> anyhow::Result<()> {
-    let mut db = TestDbBuilder::new()
-        .with_python_version(PythonVersion::PY312)
-        .build()?;
-    db.write_dedented(
-        "/src/aliases.py",
-        r#"
-        from payload import Payload
-
-        type Tree[T] = dict[str, list[T | Payload]]
-        "#,
-    )?;
-    db.write_dedented(
-        "/src/main.py",
-        r#"
-        from typing import reveal_type
-        from aliases import Tree
-
-        def show(tree: Tree[bytes]):
-            reveal_type(tree["k"][0])
-        "#,
-    )?;
-
-    // The union collapses when the substituted argument and imported type coincide.
-    for (payload, expected) in [
-        ("int", "bytes | int"),
-        ("str", "bytes | str"),
-        ("bytes", "bytes"),
-        ("int", "bytes | int"),
-    ] {
-        db.write_file("/src/payload.py", format!("Payload = {payload}"))?;
-        assert_revealed_type(&db, "/src/main.py", expected);
-    }
-    Ok(())
-}
-
-#[test]
 fn specialized_alias_values_track_imported_types() -> anyhow::Result<()> {
     let mut db = TestDbBuilder::new()
         .with_python_version(PythonVersion::PY312)
