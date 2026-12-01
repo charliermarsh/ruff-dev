@@ -1,10 +1,15 @@
 use crate::ast_node_ref::AstNodeRef;
 use crate::db::Db;
+use crate::definition::DefinitionState;
+use crate::narrowing_constraints::ScopedNarrowingConstraint;
 use crate::scope::ScopeId;
 use crate::{Program, ProgramFile};
 use ruff_db::PythonFile;
 use ruff_db::files::File;
+use ruff_db::parsed::parsed_module;
 use ruff_python_ast as ast;
+use ruff_python_ast::helpers::is_dotted_name;
+use ruff_python_ast::name::Name;
 use salsa;
 
 /// Whether evaluation produces a result object or chooses a control-flow path.
@@ -215,4 +220,50 @@ impl<'db> Expression<'db> {
     pub fn program(self, db: &'db dyn Db) -> Program<'db> {
         self.scope_id(db).program(db)
     }
+}
+
+/// Split a module-level callee such as `mod.initialize` into its receiver and
+/// its attribute name if the caller does not assign or narrow the attribute.
+///
+/// Track the receiver only when reachability needs it. The original callee
+/// expression remains the source of the attribute type and its diagnostics.
+#[salsa::tracked(returns(ref), heap_size=ruff_memory_usage::heap_size)]
+pub fn callee_receiver<'db>(
+    db: &'db dyn Db,
+    callee: Expression<'db>,
+) -> Option<(Expression<'db>, Name)> {
+    let scope = callee.scope(db);
+    if !matches!(callee.kind(db), ExpressionKind::Callee) {
+        return None;
+    }
+    let module = parsed_module(db, callee.python_file(db)).load(db);
+    let ast::Expr::Attribute(attr) = callee.node_ref(db).node(&module) else {
+        return None;
+    };
+    if !is_dotted_name(&attr.value) || attr.attr.as_str().starts_with("__") {
+        return None;
+    }
+    let index = crate::semantic_index(db, callee.program_file(db));
+    let place = index.expression_place_use(ast::ExprRef::Attribute(attr))?;
+    let binding = index
+        .use_def_map(place.scope)
+        .bindings_at_use(place.use_id)
+        .as_single()?;
+    if !place.scope.is_global()
+        || !matches!(binding.binding, DefinitionState::Undefined)
+        || binding.narrowing_constraint.constraint() != ScopedNarrowingConstraint::ALWAYS_TRUE
+    {
+        return None;
+    }
+
+    let receiver = index.try_expression(&*attr.value).unwrap_or_else(|| {
+        Expression::new(
+            db,
+            scope,
+            AstNodeRef::new(&module, &*attr.value),
+            None,
+            ExpressionKind::Callee,
+        )
+    });
+    Some((receiver, attr.attr.id.clone()))
 }
