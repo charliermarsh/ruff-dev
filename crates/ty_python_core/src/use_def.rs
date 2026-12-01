@@ -1054,6 +1054,25 @@ impl StubParameterLayout {
 }
 
 impl UseDefMapInterner {
+    /// A declaration has no control flow or non-default range information.
+    pub(super) fn finish_declaration<'db>(
+        &mut self,
+        parameters: Vec<StubParameter<'db>>,
+    ) -> Arc<UseDefMap<'db>> {
+        if let Some(layout) = StubParameterLayout::key(&parameters)
+            .as_ref()
+            .and_then(|shape| self.stub_layouts.get(shape))
+        {
+            return Arc::new(layout.instantiate(
+                parameters,
+                ScopeReachability::new(Vec::new(), ScopedReachabilityConstraintId::ALWAYS_TRUE),
+            ));
+        }
+        let mut builder = Box::new(UseDefMapBuilder::new(ScopeKind::Function));
+        builder.stub_parameters = Some(parameters);
+        self.finish(builder)
+    }
+
     /// Reuses the layout of an earlier stub in this file when the same parameter positions
     /// have annotations. The first occurrence and signatures with duplicate names build
     /// their binding and declaration tables from the individual parameters.

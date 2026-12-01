@@ -66,6 +66,7 @@ pub(crate) mod tests {
     pub(crate) struct TestDb {
         storage: salsa::Storage<Self>,
         files: Files,
+        diagnostics_only: bool,
         system: TestSystem,
         vendored: VendoredFileSystem,
         events: Events,
@@ -93,6 +94,7 @@ pub(crate) mod tests {
                 vendored,
                 events,
                 files: Files::default(),
+                diagnostics_only: false,
                 rule_selection: Arc::new(RuleSelection::from_registry(default_lint_registry())),
                 analysis_settings: AnalysisSettings::default().into(),
                 open_files: rustc_hash::FxHashSet::default(),
@@ -158,6 +160,10 @@ pub(crate) mod tests {
 
     #[salsa::db]
     impl ty_python_core::Db for TestDb {
+        fn diagnostics_only(&self) -> bool {
+            self.diagnostics_only
+        }
+
         fn should_check_file(&self, file: File) -> bool {
             !file.path(self).is_vendored_path()
         }
@@ -234,6 +240,7 @@ pub(crate) mod tests {
         files: Vec<(&'a str, &'a str)>,
         /// Whether module resolution should include packages from the synthetic virtual environment.
         third_party_packages: bool,
+        diagnostics_only: bool,
         rule_selection: Option<RuleSelection>,
     }
 
@@ -245,6 +252,7 @@ pub(crate) mod tests {
                 src_roots: vec![SystemPathBuf::from("/src")],
                 files: vec![],
                 third_party_packages: false,
+                diagnostics_only: false,
                 rule_selection: None,
             }
         }
@@ -287,8 +295,14 @@ pub(crate) mod tests {
             self
         }
 
+        pub(crate) fn for_cli_diagnostics(mut self) -> Self {
+            self.diagnostics_only = true;
+            self
+        }
+
         pub(crate) fn build(self) -> anyhow::Result<TestDb> {
             let mut db = TestDb::new();
+            db.diagnostics_only = self.diagnostics_only;
 
             if let Some(selection) = self.rule_selection {
                 db.rule_selection = Arc::new(selection);

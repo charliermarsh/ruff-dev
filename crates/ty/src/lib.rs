@@ -194,7 +194,11 @@ fn run_check(args: CheckCommand) -> anyhow::Result<ExitStatus> {
         project_metadata.apply_uv_workspace(&system, workspace)?;
     }
 
-    let mut db = ProjectDatabase::fallible(project_metadata, system)?;
+    let mut db = if matches!(mode, MainLoopMode::Check) && !watch && memory_report.is_none() {
+        ProjectDatabase::for_cli_diagnostics(project_metadata, system)?
+    } else {
+        ProjectDatabase::fallible(project_metadata, system)?
+    };
     let project = db.project();
 
     if matches!(mode, MainLoopMode::UpdateBaseline) && project.settings(&db).baseline().is_none() {

@@ -58,7 +58,12 @@ pub trait ParallelIteratorExt: ParallelIterator + Sized {
         db: &ProjectDatabase,
         op: impl Fn(&ProjectDatabase, Self::Item) + Send + Sync,
     ) {
-        self.for_each_with(db.clone(), move |db, item| {
+        // Keep the database snapshot behind a pointer, as in `map_with_db`. Rayon
+        // can hold several copies of this state on the stack during a check.
+        // Adding a database option must not reduce the stack available to recursive
+        // inference or indexing on a worker.
+        self.for_each_with(Box::new(db.clone()), move |db, item| {
+            let db = db.as_ref();
             salsa::attach_allow_change(db, || op(db, item));
         });
     }

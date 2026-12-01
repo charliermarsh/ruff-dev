@@ -243,11 +243,66 @@ impl ConditionFlowSnapshot {
     }
 }
 
+/// Only frozen, bundled stubs can resolve simple reads from syntax. After
+/// an unannotated collection initializer, annotated assignments can feed
+/// constraints back into earlier bindings and need the full visitor.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum StubReadMode {
+    Disabled,
+    Lexical,
+    TrackCollections,
+}
+
+enum PendingScope<'db> {
+    Active(Box<UseDefMapBuilder<'db>>),
+    Declaration(Vec<StubParameter<'db>>),
+}
+
+impl<'db> std::ops::Deref for PendingScope<'db> {
+    type Target = UseDefMapBuilder<'db>;
+    fn deref(&self) -> &Self::Target {
+        let Self::Active(builder) = self else {
+            unreachable!("a declaration has no executable body or nested scopes")
+        };
+        builder
+    }
+}
+
+impl std::ops::DerefMut for PendingScope<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let Self::Active(builder) = self else {
+            unreachable!("a declaration has no executable body or nested scopes")
+        };
+        builder
+    }
+}
+
+fn parameter_nodes(
+    parameters: &ast::Parameters,
+) -> impl Iterator<Item = ParameterDefinitionNodeRef<'_>> {
+    parameters
+        .iter_non_variadic_params()
+        .map(ParameterDefinitionNodeRef::Parameter)
+        .chain(
+            parameters
+                .vararg
+                .as_deref()
+                .map(ParameterDefinitionNodeRef::VariadicPositionalParameter),
+        )
+        .chain(
+            parameters
+                .kwarg
+                .as_deref()
+                .map(ParameterDefinitionNodeRef::VariadicKeywordParameter),
+        )
+}
+
 pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     // Builder state
     db: &'db dyn Db,
     file: ProgramFile<'db>,
     source_type: PySourceType,
+    stub_reads: StubReadMode,
     module: &'ast ParsedModuleRef,
     scope_stack: Vec<ScopeInfo<'ast>>,
     /// The assignments we're currently visiting, with
@@ -290,7 +345,7 @@ pub(super) struct SemanticIndexBuilder<'db, 'ast> {
     place_tables: IndexVec<FileScopeId, PlaceTableBuilder>,
     ast_ids: AstIdsBuilder<'db>,
     // Box to avoid copying large builders when this index grows.
-    use_def_maps: IndexVec<FileScopeId, Box<UseDefMapBuilder<'db>>>,
+    use_def_maps: IndexVec<FileScopeId, PendingScope<'db>>,
     scopes_by_node: FxHashMap<NodeWithScopeKey, FileScopeId>,
     expressions_by_node: FxHashMap<ExpressionNodeKey, Expression<'db>>,
     unpacks_by_target: FxHashMap<ExpressionNodeKey, Unpack<'db>>,
@@ -338,6 +393,15 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             db,
             file,
             source_type: source_file.source_type(db),
+            stub_reads: if db.diagnostics_only()
+                && db.files().is_frozen()
+                && source_file.source_type(db).is_stub()
+                && source_file.path(db).is_vendored_path()
+            {
+                StubReadMode::Lexical
+            } else {
+                StubReadMode::Disabled
+            },
             module: module_ref,
             scope_stack: Vec::new(),
             current_assignments: Vec::new(),
@@ -528,7 +592,9 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         let file_scope_id = self.scopes.push(scope);
         self.place_tables.push(PlaceTableBuilder::default());
         self.use_def_maps
-            .push(Box::new(UseDefMapBuilder::new(scope_kind)));
+            .push(PendingScope::Active(Box::new(UseDefMapBuilder::new(
+                scope_kind,
+            ))));
 
         let scope_id = ScopeId::new(self.db, self.file, file_scope_id);
 
@@ -1527,11 +1593,19 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         place: ScopedPlaceId,
         definition_node: impl Into<DefinitionNodeRef<'ast, 'db>> + std::fmt::Debug + Copy,
     ) -> Definition<'db> {
+        self.create_definition_in_scope(self.current_scope_id(), place, definition_node)
+    }
+
+    fn create_definition_in_scope(
+        &mut self,
+        scope: ScopeId<'db>,
+        place: ScopedPlaceId,
+        definition_node: impl Into<DefinitionNodeRef<'ast, 'db>> + std::fmt::Debug + Copy,
+    ) -> Definition<'db> {
         let node = definition_node.into();
         let kind = node.into_owned(self.module);
         let is_reexported = kind.is_reexported();
-        let definition =
-            Definition::new(self.db, self.current_scope_id(), place, kind, is_reexported);
+        let definition = Definition::new(self.db, scope, place, kind, is_reexported);
 
         match node {
             // Loop headers are retrieved through the loop token.
@@ -3184,22 +3258,86 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         self.flow_restore(included_path)
     }
 
-    fn declare_parameters(&mut self, parameters: &'ast ast::Parameters, parameter_only: bool) {
-        let nodes = parameters
-            .iter_non_variadic_params()
-            .map(ParameterDefinitionNodeRef::Parameter)
-            .chain(
-                parameters
-                    .vararg
-                    .as_deref()
-                    .map(ParameterDefinitionNodeRef::VariadicPositionalParameter),
+    /// A signature without executable code belongs to two lexical regions.
+    /// Defaults and annotations are reads in the surrounding scope. The
+    /// remaining body is a leaf scope containing only the parameter definitions.
+    fn record_stub_regions(&mut self, function: &'ast ast::StmtFunctionDef) -> bool {
+        let parent = self.current_scope();
+        if self.stub_reads == StubReadMode::Disabled
+            || self.semantic_checker.is_some()
+            || self.in_try_statement
+            || self.in_type_checking_block
+            || function.type_params.is_some()
+            || !matches!(
+                self.scopes[parent].kind(),
+                ScopeKind::Class | ScopeKind::Module
             )
-            .chain(
-                parameters
-                    .kwarg
-                    .as_deref()
-                    .map(ParameterDefinitionNodeRef::VariadicKeywordParameter),
-            );
+            || function.body.is_empty()
+        {
+            return false;
+        }
+        let body = ast::helpers::body_without_leading_docstring(&function.body);
+        if !(body.is_empty() || ast::helpers::is_stub_body(body)) {
+            return false;
+        }
+
+        let header = function
+            .parameters
+            .iter()
+            .flat_map(|p| [p.annotation(), p.default()])
+            .chain([function.returns.as_deref()])
+            .flatten();
+        if !self.ast_ids.record_lexical_region(header, parent) {
+            return false;
+        }
+
+        let node = NodeWithScopeRef::Function(function);
+        let end = self.scopes.next_index() + 1;
+        let id = self.scopes.push(Scope::new(
+            Some(parent),
+            node.to_kind(self.module),
+            end..end,
+        ));
+        let scope = ScopeId::new(self.db, self.file, id);
+        self.scope_ids_by_scope.push(scope);
+        self.scopes_by_node.insert(node.node_key(), id);
+
+        let mut places = PlaceTableBuilder::default();
+        let mut parameters = Vec::with_capacity(function.parameters.len());
+        // Allocate in the same order as the full scope builder, including
+        // keyword-only parameters before the variadic positional parameter.
+        for node in parameter_nodes(&function.parameters) {
+            let parameter = node.parameter();
+            let (symbol, _) = places.add_name(parameter.name.id());
+            let entry = places.symbol_mut(symbol);
+            entry.mark_bound();
+            entry.mark_parameter();
+            if let Some(annotation) = &parameter.annotation {
+                entry.mark_declared();
+                self.annotations.push(annotation.node_index().load());
+            }
+            parameters.push(StubParameter {
+                symbol,
+                definition: self.create_definition_in_scope(scope, symbol.into(), node),
+                annotated: parameter.annotation.is_some(),
+            });
+        }
+        if let Some(returns) = &function.returns {
+            self.annotations.push(returns.node_index().load());
+        }
+        for stmt in &function.body {
+            if let ast::Stmt::Expr(expr) = stmt {
+                self.ast_ids.record_expression(expr.value.as_ref(), id);
+            }
+        }
+        self.place_tables.push(places);
+        self.use_def_maps
+            .push(PendingScope::Declaration(parameters));
+        true
+    }
+
+    fn declare_parameters(&mut self, parameters: &'ast ast::Parameters, parameter_only: bool) {
+        let nodes = parameter_nodes(parameters);
         if parameter_only {
             let parameters = nodes
                 .map(|node| self.declare_stub_parameter(node))
@@ -3361,7 +3499,14 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 
     pub(super) fn build(mut self) -> SemanticIndex<'db> {
         self.visit_body(self.module.suite());
+        self.finish()
+    }
 
+    // Keep temporary tables and the declaration layout builder off the stack
+    // while recursively visiting a module, which may itself be a dependency
+    // discovered deep in type inference.
+    #[inline(never)]
+    fn finish(mut self) -> SemanticIndex<'db> {
         // Pop the root scope
         self.pop_scope();
         let enclosing_snapshots = self.finish_enclosing_snapshots();
@@ -3425,7 +3570,12 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             use_def_maps: self
                 .use_def_maps
                 .into_iter()
-                .map(|builder| use_def_map_interner.finish(builder))
+                .map(|builder| match builder {
+                    PendingScope::Active(active) => use_def_map_interner.finish(active),
+                    PendingScope::Declaration(params) => {
+                        use_def_map_interner.finish_declaration(params)
+                    }
+                })
                 .collect(),
             enclosing_lambda_statements: FrozenMap::from(self.enclosing_lambda_statements),
             collections_by_use: FrozenMap::from(self.collections_by_use),
@@ -3452,6 +3602,30 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
     fn source_text(&self) -> &SourceText {
         self.source_text
             .get_or_init(|| source_text(self.db, self.file.file(self.db)))
+    }
+
+    /// Annotations, bases and parameter defaults in stubs resolve against the
+    /// entire scope, even for names defined later. The local binding at this
+    /// point and any snapshots of enclosing scopes are irrelevant to these reads.
+    fn visit_stub_deferred_expression(&mut self, expr: &'ast ast::Expr) {
+        let scope = self.current_scope();
+        if self.stub_reads != StubReadMode::Disabled
+            && self.semantic_checker.is_none()
+            && !self.in_try_statement
+            && matches!(
+                self.scopes[scope].kind(),
+                ScopeKind::Module | ScopeKind::Class
+            )
+            && !(self.stub_reads == StubReadMode::TrackCollections
+                && self
+                    .current_statements
+                    .last()
+                    .is_some_and(|statement| statement.constrains_collection(expr)))
+            && self.ast_ids.record_lexical_region([expr], scope)
+        {
+            return;
+        }
+        self.visit_expr(expr);
     }
 
     fn visit_expr_with_context(&mut self, expr: &'ast ast::Expr, context: ExpressionContext) {
@@ -3893,56 +4067,60 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     self.visit_decorator(decorator);
                 }
 
-                // Evaluate default args before we visit the body. If the default expression ends
-                // up looking at locally bound variables, `nonlocal` or `global` assignments in the
-                // body shouldn't affect their inferred values. For example:
-                // ```
-                // x = 1
-                // def f(y=reveal_type(x)):  # Literal[1]
-                //     global x
-                //     x = 2
-                // reveal_type(x)  # Literal[1, 2]
-                // ```
-                for default in parameters
-                    .iter_non_variadic_params()
-                    .filter_map(|param| param.default.as_deref())
-                {
-                    self.visit_expr(default);
-                }
+                let nested_bindings = if self.record_stub_regions(function_def) {
+                    FxHashMap::default()
+                } else {
+                    // Evaluate default args before we visit the body. If the default expression ends
+                    // up looking at locally bound variables, `nonlocal` or `global` assignments in the
+                    // body shouldn't affect their inferred values. For example:
+                    // ```
+                    // x = 1
+                    // def f(y=reveal_type(x)):  # Literal[1]
+                    //     global x
+                    //     x = 2
+                    // reveal_type(x)  # Literal[1, 2]
+                    // ```
+                    for default in parameters
+                        .iter_non_variadic_params()
+                        .filter_map(|param| param.default.as_deref())
+                    {
+                        self.visit_stub_deferred_expression(default);
+                    }
 
-                let nested_bindings = self.with_type_params(
-                    NodeWithScopeRef::FunctionTypeParameters(function_def),
-                    type_params.as_deref(),
-                    |builder| {
-                        builder.visit_parameters(parameters);
-                        if let Some(returns) = returns {
-                            builder.visit_annotation(returns);
-                        }
+                    self.with_type_params(
+                        NodeWithScopeRef::FunctionTypeParameters(function_def),
+                        type_params.as_deref(),
+                        |builder| {
+                            builder.visit_parameters(parameters);
+                            if let Some(returns) = returns {
+                                builder.visit_annotation(returns);
+                            }
 
-                        builder.push_scope(NodeWithScopeRef::Function(function_def));
+                            builder.push_scope(NodeWithScopeRef::Function(function_def));
 
-                        // A leading docstring does not change any bindings. Still visit
-                        // it below to record its scope and statement range.
-                        let rest = ast::helpers::body_without_leading_docstring(body);
-                        let parameter_only = (!body.is_empty() && rest.is_empty())
-                            || ast::helpers::is_stub_body(rest);
-                        builder.declare_parameters(parameters, parameter_only);
+                            // A leading docstring does not change any bindings. Still visit
+                            // it below to record its scope and statement range.
+                            let rest = ast::helpers::body_without_leading_docstring(body);
+                            let parameter_only = (!body.is_empty() && rest.is_empty())
+                                || ast::helpers::is_stub_body(rest);
+                            builder.declare_parameters(parameters, parameter_only);
 
-                        let mut first_parameter_name = parameters
-                            .iter_non_variadic_params()
-                            .next()
-                            .map(|first_param| first_param.parameter.name.id().as_str());
-                        std::mem::swap(
-                            &mut builder.current_first_parameter_name,
-                            &mut first_parameter_name,
-                        );
+                            let mut first_parameter_name = parameters
+                                .iter_non_variadic_params()
+                                .next()
+                                .map(|first_param| first_param.parameter.name.id().as_str());
+                            std::mem::swap(
+                                &mut builder.current_first_parameter_name,
+                                &mut first_parameter_name,
+                            );
 
-                        builder.visit_body(body);
+                            builder.visit_body(body);
 
-                        builder.current_first_parameter_name = first_parameter_name;
-                        builder.pop_scope()
-                    },
-                );
+                            builder.current_first_parameter_name = first_parameter_name;
+                            builder.pop_scope()
+                        },
+                    )
+                };
 
                 // The nested bindings returned by `pop_scope` are exactly the ones that are
                 // potentially visible at this point. That is, they include `global` and `nonlocal`
@@ -4010,7 +4188,12 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                     class.type_params.as_deref(),
                     |builder| {
                         if let Some(arguments) = &class.arguments {
-                            builder.visit_arguments(arguments);
+                            for base in &*arguments.args {
+                                builder.visit_stub_deferred_expression(base);
+                            }
+                            for keyword in &*arguments.keywords {
+                                builder.visit_keyword(keyword);
+                            }
                         }
 
                         builder.push_scope(NodeWithScopeRef::Class(class));
@@ -4351,6 +4534,11 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
                 debug_assert_eq!(&self.current_assignments, &[]);
 
                 self.visit_expr(&node.value);
+                if self.stub_reads == StubReadMode::Lexical
+                    && is_collection_initializer(&node.value)
+                {
+                    self.stub_reads = StubReadMode::TrackCollections;
+                }
 
                 // Unannotated collection initializers must be standalone expressions to participate
                 // in full-scope bidirectional inference.
@@ -5585,7 +5773,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
 impl<'ast> Visitor<'ast> for SemanticIndexBuilder<'_, 'ast> {
     fn visit_annotation(&mut self, expression: &'ast ast::Expr) {
         self.annotations.push(expression.node_index().load());
-        self.visit_expr(expression);
+        self.visit_stub_deferred_expression(expression);
     }
 
     fn visit_stmt(&mut self, stmt: &'ast ast::Stmt) {

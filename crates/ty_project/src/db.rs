@@ -107,6 +107,7 @@ pub struct ProjectDatabase {
     // Structural reloads must update the existing `Project` in place via salsa
     // setters instead of swapping in a freshly constructed handle.
     project: Option<Project>,
+    diagnostics_only: bool,
     files: Files,
     uv_environments: UvEnvironments,
 
@@ -127,7 +128,21 @@ impl ProjectDatabase {
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
     {
-        Self::new(project_metadata, system, &FallibleStrategy)
+        Self::new(project_metadata, system, &FallibleStrategy, false)
+    }
+
+    /// Creates a database exclusively for one-shot CLI diagnostics.
+    ///
+    /// Once frozen, this may omit use IDs and unbound symbols in bundled
+    /// stubs. Use [`Self::fallible`] for semantic queries or incremental checks.
+    pub fn for_cli_diagnostics<S>(
+        project_metadata: ProjectMetadata,
+        system: S,
+    ) -> anyhow::Result<Self>
+    where
+        S: System + 'static + Send + Sync + RefUnwindSafe,
+    {
+        Self::new(project_metadata, system, &FallibleStrategy, true)
     }
 
     /// Creates a new database, substituting default values for any misconfigured settings.
@@ -135,7 +150,7 @@ impl ProjectDatabase {
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
     {
-        let Ok(db) = Self::new(project_metadata, system, &UseDefaultStrategy);
+        let Ok(db) = Self::new(project_metadata, system, &UseDefaultStrategy, false);
         db
     }
 
@@ -168,12 +183,14 @@ impl ProjectDatabase {
         project_metadata: ProjectMetadata,
         system: S,
         strategy: &Strategy,
+        diagnostics_only: bool,
     ) -> Result<Self, Strategy::Error<anyhow::Error>>
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
     {
         let mut db = Self {
             project: None,
+            diagnostics_only,
             storage: salsa::Storage::new(if tracing::enabled!(tracing::Level::TRACE) {
                 Some(Box::new({
                     move |event: Event| {
@@ -667,6 +684,10 @@ impl SemanticDb for ProjectDatabase {
 
 #[salsa::db]
 impl ty_python_core::Db for ProjectDatabase {
+    fn diagnostics_only(&self) -> bool {
+        self.diagnostics_only
+    }
+
     fn should_check_file(&self, file: File) -> bool {
         // Avoid creating a dependency on the `should_check_file` query for vendored files.
         if file.path(self).is_vendored_path() {
