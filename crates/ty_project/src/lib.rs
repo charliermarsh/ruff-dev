@@ -537,9 +537,16 @@ impl Project {
         let open_files = self.open_files(db);
         let check_start = ruff_db::Instant::now();
 
+        // Rayon can keep multiple database snapshots on the stack when splitting a job.
+        // Keep each snapshot, including its import tracking state, behind a single pointer
+        // to leave room for recursive type inference.
+        let mut worker = Box::new(db.clone());
+        if matches!(&files, ProjectFiles::Indexed(_)) {
+            worker.track_imports();
+        }
         files
             .parallel_checks(db)
-            .for_each_with_project_db(db, |db, file| {
+            .for_each_with_project_db(worker, |db, file| {
                 db.unwind_if_revision_cancelled();
 
                 if db.uv_environments().is_initialization_pending(db, file) {
@@ -582,6 +589,9 @@ impl Project {
                     Err(io_error) => {
                         reporter.report_checked_file(db, file, std::slice::from_ref(io_error));
                     }
+                }
+                if let ProjectFiles::Indexed(indexed) = &files {
+                    ruff_db::Db::files(db).release_imports(|file| indexed.contains(file));
                 }
             });
 

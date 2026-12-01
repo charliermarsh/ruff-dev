@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use dashmap::mapref::entry::Entry;
 pub use directory::{
@@ -19,6 +19,7 @@ use crate::diagnostic::{Span, UnifiedFile};
 use crate::file_revision::FileRevision;
 use crate::files::file_root::FileRoots;
 use crate::files::private::FileStatus;
+use crate::parsed::ParsedModule;
 use crate::source::SourceText;
 use crate::system::{
     SystemPath, SystemPathBuf, SystemVirtualPath, SystemVirtualPathBuf, deduplicate_nested_paths,
@@ -61,6 +62,29 @@ pub fn vendored_path_to_file(
 #[derive(Default, Clone)]
 pub struct Files {
     inner: Arc<FilesInner>,
+    imports: Option<Box<Imports>>,
+}
+
+/// A tree used by subsequent file checks is likely to be used again.
+/// Keep it through a short window of checks and only release it if it
+/// remained idle throughout. Each initial parse gets one such window.
+pub(crate) const IMPORT_GRACE: usize = 8;
+
+#[derive(Default)]
+struct Imports {
+    // Only the worker that parsed a dependency can start its grace period.
+    pending: Mutex<Vec<(File, ParsedModule)>>,
+    // Count completed checks across all jobs, including short jobs.
+    waiting: Arc<Mutex<VecDeque<Vec<ParsedModule>>>>,
+}
+
+impl Clone for Imports {
+    fn clone(&self) -> Self {
+        Self {
+            pending: Mutex::default(),
+            waiting: self.waiting.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -84,7 +108,63 @@ struct FilesInner {
     roots: std::sync::RwLock<FileRoots>,
 }
 
+// stacker runs callbacks directly on targets without stack switching.
+// Match its psm and Windows fiber backends. Reloads deep in an import
+// chain need enough stack both to parse and to build the node index.
+#[cfg(feature = "stacker")]
+pub(crate) const CAN_GROW: bool = psm::psm_stack_manipulation! {
+    yes { true }
+    no { cfg!(all(windows, not(miri))) }
+};
+#[cfg(not(feature = "stacker"))]
+pub(crate) const CAN_GROW: bool = false;
+
 impl Files {
+    /// Enable collection on a one-shot check and its worker clones.
+    pub fn track_imports(&mut self) {
+        if CAN_GROW && self.is_frozen() {
+            self.imports = Some(Box::default());
+        }
+    }
+
+    pub(crate) fn tracking_imports(&self) -> bool {
+        self.imports.is_some()
+    }
+
+    pub(crate) fn record_import(&self, file: File, module: &ParsedModule) {
+        if let Some(imports) = &self.imports {
+            imports.pending.lock().unwrap().push((file, module.clone()));
+        }
+    }
+
+    /// Only initial parses are recorded. An import needed again after
+    /// collection keeps its replacement syntax for the rest of the check.
+    pub fn release_imports(&self, is_project_file: impl Fn(File) -> bool) {
+        if let Some(imports) = &self.imports {
+            let modules = std::mem::take(&mut *imports.pending.lock().unwrap());
+            let mut candidates = Vec::new();
+            for (file, module) in modules {
+                if !is_project_file(file) {
+                    module.start_grace_period();
+                    candidates.push(module);
+                }
+            }
+
+            let expired = {
+                let mut waiting = imports.waiting.lock().unwrap();
+                waiting.push_back(candidates);
+                if waiting.len() <= IMPORT_GRACE {
+                    return;
+                }
+                waiting.pop_front().unwrap()
+            };
+            // Never drop trees while holding the shared queue lock.
+            for module in expired {
+                module.release_if_idle();
+            }
+        }
+    }
+
     /// Freezes all inputs on files created from now on.
     ///
     /// Existing files retain their current durability. Callers should therefore call this before

@@ -55,10 +55,11 @@ pub trait ParallelIteratorExt: ParallelIterator + Sized {
     /// query stack.
     fn for_each_with_project_db(
         self,
-        db: &ProjectDatabase,
+        db: Box<ProjectDatabase>,
         op: impl Fn(&ProjectDatabase, Self::Item) + Send + Sync,
     ) {
-        self.for_each_with(db.clone(), move |db, item| {
+        self.for_each_with(db, move |db, item| {
+            let db = db.as_ref();
             salsa::attach_allow_change(db, || op(db, item));
         });
     }

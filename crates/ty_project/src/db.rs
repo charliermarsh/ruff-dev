@@ -152,6 +152,10 @@ impl ProjectDatabase {
         self.files.freeze();
     }
 
+    pub(super) fn track_imports(&mut self) {
+        self.files.track_imports();
+    }
+
     /// Permanently marks the project as never having open files.
     pub fn freeze_open_files(&mut self) {
         let project = self.project();

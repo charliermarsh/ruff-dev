@@ -1,5 +1,6 @@
 use std::fmt::Formatter;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -13,7 +14,7 @@ use ruff_python_parser::{
 };
 
 use crate::files::File;
-use crate::source::{read_source_text, source_text};
+use crate::source::{SourceText, read_source_text, source_text};
 use crate::{Db, PythonFile};
 
 /// Returns the parsed AST of `file`, including its token stream.
@@ -39,7 +40,27 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
 
     let parsed = parsed_module_impl(db, source_file, python_version);
 
-    ParsedModule::new(source_file, python_version, parsed)
+    let initial = Some(indexed::IndexedModule::new(parsed));
+    let track = db.files().tracking_imports()
+        && source_file.path(db).is_system_path()
+        && source_file.source_type(db).is_py_file();
+    let inner = if track {
+        Syntax::Collectible {
+            slot: RwLock::new(initial),
+            reused: AtomicBool::new(true),
+        }
+    } else {
+        Syntax::Regular(ArcSwapOption::new(initial))
+    };
+    let module = ParsedModule {
+        file: source_file,
+        python_version,
+        inner: Arc::new(inner),
+    };
+    if track {
+        db.files().record_import(source_file, &module);
+    }
+    module
 }
 
 pub(super) fn disable_eviction(db: &mut dyn Db) {
@@ -58,13 +79,17 @@ fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) ->
 
     let options = ParseOptions::from(ty).with_target_version(target_version);
 
+    parse_source(&source, options)
+}
+
+fn parse_source(source: &SourceText, options: ParseOptions) -> Parsed<ModModule> {
     // Notebooks parse each cell as an independent module so a syntax error confined to one cell is
     // surfaced instead of being masked by a later cell's content. Regular files take the existing
     // single-parse path.
     if let Some(notebook) = source.as_notebook() {
-        parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options)
+        parse_cells_unchecked(source, notebook.cell_offsets().content_ranges(), &options)
     } else {
-        parse_unchecked(&source, options)
+        parse_unchecked(source, options)
             .try_into_module()
             .expect("PySourceType always parses into a module")
     }
@@ -118,42 +143,101 @@ pub fn parsed_string_annotation(
 pub struct ParsedModule {
     file: File,
     python_version: PythonVersion,
-    inner: Arc<ArcSwapOption<indexed::IndexedModule>>,
+    inner: Arc<Syntax>,
+}
+
+#[derive(Debug)]
+enum Syntax {
+    Regular(ArcSwapOption<indexed::IndexedModule>),
+    Collectible {
+        slot: RwLock<Option<Arc<indexed::IndexedModule>>>,
+        reused: AtomicBool,
+    },
 }
 
 impl ParsedModule {
-    fn new(file: File, python_version: PythonVersion, parsed: Parsed<ModModule>) -> Self {
-        Self {
-            file,
-            python_version,
-            inner: Arc::new(ArcSwapOption::new(Some(indexed::IndexedModule::new(
-                parsed,
-            )))),
+    /// The bit is only a cache hint. The lock and reference count below
+    /// protect readers regardless of the value we observe.
+    pub(crate) fn start_grace_period(&self) {
+        if let Syntax::Collectible { reused, .. } = &*self.inner {
+            reused.store(false, Ordering::Relaxed);
         }
     }
+
+    /// Exclude new readers while testing for existing ones. This way the
+    /// last reference to a deep syntax tree cannot end up on an importer's
+    /// stack just as we release our own.
+    pub(crate) fn release_if_idle(&self) {
+        if let Syntax::Collectible { slot, reused } = &*self.inner
+            && !reused.load(Ordering::Relaxed)
+            && let Ok(mut guard) = slot.try_write()
+            && let Some(tree) = guard.as_ref()
+            && Arc::strong_count(tree) == 1
+        {
+            let tree = guard.take();
+            drop(guard);
+            drop(tree);
+        }
+    }
+
+    fn load_tree(&self) -> Option<Arc<indexed::IndexedModule>> {
+        match &*self.inner {
+            Syntax::Regular(slot) => slot.load_full(),
+            Syntax::Collectible { slot, reused } => {
+                let tree = slot.read().unwrap();
+                if !reused.load(Ordering::Relaxed) {
+                    reused.store(true, Ordering::Relaxed);
+                }
+                tree.clone()
+            }
+        }
+    }
+
+    fn reload(&self, db: &dyn Db) -> Arc<indexed::IndexedModule> {
+        let parsed = match &*self.inner {
+            Syntax::Regular(slot) => {
+                let tree = indexed::IndexedModule::new(parsed_module_impl(
+                    db,
+                    self.file,
+                    self.python_version,
+                ));
+                slot.store(Some(tree.clone()));
+                tree
+            }
+            Syntax::Collectible { slot, .. } => {
+                // Never run Salsa queries while holding the write lock. Another
+                // worker may be waiting for this module to finish loading.
+                let source = source_text(db, self.file);
+                let options = ParseOptions::from(self.file.source_type(db))
+                    .with_target_version(self.python_version);
+                let mut guard = slot.write().unwrap();
+                if let Some(tree) = &*guard {
+                    return tree.clone();
+                }
+                // A long import chain may have consumed most of the stack.
+                // Both parsing and constructing the node index can recurse.
+                let build = || indexed::IndexedModule::new(parse_source(&source, options));
+                #[cfg(feature = "stacker")]
+                let tree = stacker::grow(crate::STACK_SIZE, build);
+                #[cfg(not(feature = "stacker"))]
+                let tree = build();
+                *guard = Some(tree.clone());
+                tree
+            }
+        };
+        tracing::debug!(
+            "File `{}` was reparsed after being collected in the current Salsa revision",
+            self.file.path(db)
+        );
+        parsed
+    }
+
     /// Loads a reference to the parsed module.
     ///
     /// Note that holding on to the reference will prevent garbage collection
     /// of the AST. This method will reparse the module if it has been collected.
     pub fn load(&self, db: &dyn Db) -> ParsedModuleRef {
-        let parsed = match self.inner.load_full() {
-            Some(parsed) => parsed,
-            None => {
-                // Re-parse the file.
-                let parsed = indexed::IndexedModule::new(parsed_module_impl(
-                    db,
-                    self.file,
-                    self.python_version,
-                ));
-                tracing::debug!(
-                    "File `{}` was reparsed after being collected in the current Salsa revision",
-                    self.file.path(db)
-                );
-
-                self.inner.store(Some(parsed.clone()));
-                parsed
-            }
-        };
+        let parsed = self.load_tree().unwrap_or_else(|| self.reload(db));
 
         ParsedModuleRef {
             indexed: parsed,
@@ -183,7 +267,13 @@ impl ParsedModule {
 
     /// Clear the parsed module, dropping the AST once all references to it are dropped.
     pub fn clear(&self) {
-        self.inner.store(None);
+        match &*self.inner {
+            Syntax::Regular(slot) => slot.store(None),
+            Syntax::Collectible { slot, .. } => {
+                let tree = slot.write().unwrap().take();
+                drop(tree);
+            }
+        }
     }
 }
 
@@ -209,7 +299,7 @@ impl GetSize for ParsedModule {
 
         // The cache slot stays allocated even after the AST is cleared.
         let slot_size = size_of_val(&*self.inner);
-        let (ast_size, tracker) = self.inner.load().get_heap_size_with_tracker(tracker);
+        let (ast_size, tracker) = self.load_tree().get_heap_size_with_tracker(tracker);
         (slot_size + ast_size, tracker)
     }
 }
@@ -991,6 +1081,9 @@ class C[T](Base, metaclass=Meta):
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "stacker")]
+    use std::sync::Arc;
+
     use crate::Db;
     use crate::PythonFile;
     use crate::files::{system_path_to_file, vendored_path_to_file};
@@ -1004,6 +1097,68 @@ mod tests {
     use ruff_python_ast::PythonVersion;
     use salsa::EventKind;
     use zip::CompressionMethod;
+
+    #[cfg(feature = "stacker")]
+    #[test]
+    fn collect_imports_after_a_file_check() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        for path in ["dep.py", "held.py", "project.py", "stub.pyi", "busy.py"] {
+            db.write_file(path, "x: int = 1")?;
+        }
+        db.files.freeze();
+        db.files.track_imports();
+        if !crate::files::CAN_GROW {
+            assert!(!db.files.tracking_imports());
+            return Ok(());
+        }
+        let parse = |path: &str| {
+            let file = system_path_to_file(&db, path).unwrap();
+            parsed_module(&db, PythonFile::new(&db, file, PythonVersion::latest_ty()))
+        };
+        let dep = parse("dep.py");
+        let held = parse("held.py");
+        let project = parse("project.py");
+        let stub = parse("stub.pyi");
+        let busy = parse("busy.py");
+        let initial = dep.load(&db).syntax().clone();
+        let reader = held.load(&db);
+
+        let other = db.clone();
+        other.files.release_imports(|_| false);
+        assert!(dep.load_tree().is_some());
+
+        db.files.release_imports(|file| file == project.file);
+        drop(busy.load(&other));
+        for _ in 1..crate::files::IMPORT_GRACE {
+            other.files.release_imports(|_| false);
+        }
+        // Inspect the slot without registering another access.
+        let super::Syntax::Collectible { slot, .. } = &*dep.inner else {
+            panic!("expected a tracked dependency");
+        };
+        assert!(slot.read().unwrap().is_some());
+        other.files.release_imports(|_| false);
+        assert!(dep.load_tree().is_none());
+        assert!(busy.load_tree().is_some());
+        assert!(stub.load_tree().is_some());
+        assert!(project.load_tree().is_some());
+        assert!(Arc::ptr_eq(&reader.indexed, &held.load(&db).indexed));
+        drop(reader);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(move || dep.load(&other));
+            let second = dep.load(&db);
+            (first.join().unwrap(), second)
+        });
+        assert!(Arc::ptr_eq(&first.indexed, &second.indexed));
+        assert_eq!(initial, *first.syntax());
+        drop((first, second));
+
+        db.files.release_imports(|_| false);
+        assert!(dep.load_tree().is_some());
+        assert!(held.load_tree().is_some());
+        Ok(())
+    }
 
     #[test]
     fn python_file() -> crate::system::Result<()> {
