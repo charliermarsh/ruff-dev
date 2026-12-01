@@ -1236,7 +1236,7 @@ pub(super) fn walk_specialization_types<'db, V: TypeVisitor<'db> + ?Sized>(
 /// visit the same specialization once for every path to it.
 #[derive(Default)]
 pub(super) struct CompositionCache<'db> {
-    visits: Cell<u8>,
+    mapped_child: Cell<bool>,
     results: RefCell<FxHashMap<Composition<'db>, Specialization<'db>>>,
 }
 
@@ -1502,17 +1502,18 @@ impl<'db> Specialization<'db> {
             _ => return map(),
         };
 
-        // Avoid allocating a table for small substitutions.
         let cache = &visitor.compositions;
-        if cache.visits.get() < 4 {
-            cache.visits.set(cache.visits.get() + 1);
-            return map();
-        }
         if let Some(result) = cache.results.borrow().get(&key) {
+            cache.mapped_child.set(true);
             return *result;
         }
+
+        // Only a composition that maps another specialization can multiply
+        // the work below it. Each child signals its parent when it returns.
+        cache.mapped_child.set(false);
         let result = map();
-        if visitor.default.get().is_none() {
+        let mapped_child = cache.mapped_child.replace(true);
+        if mapped_child && visitor.default.get().is_none() {
             cache.results.borrow_mut().insert(key, result);
         }
         result
@@ -5403,6 +5404,8 @@ mod tests {
         let [a, b] = create_typevars(db, ["A", "B"]);
         let context = GenericContext::from_typevar_instances(db, &env, [a, b]);
         let original = context.identity_specialization(db);
+        let list = |ty| KnownClass::List.to_specialized_instance(db, &env, &[ty]);
+        let nested = context.specialize(db, &[list(Type::TypeVar(a)), list(Type::TypeVar(b))]);
 
         for _ in 0..4 {
             for (variable, replacement, expected) in [
@@ -5421,6 +5424,14 @@ mod tests {
                 ));
                 let mapped = original.apply_type_mapping_impl(db, &mapping, &[], &visitor);
                 assert_eq!(mapped.types(db), expected);
+
+                let mapped = nested.apply_type_mapping_impl(db, &mapping, &[], &visitor);
+                assert_eq!(mapped.types(db), expected.map(list));
+                let key = Composition::Replace(nested, variable, replacement);
+                assert_eq!(
+                    visitor.compositions.results.borrow().get(&key),
+                    Some(&mapped)
+                );
             }
 
             for ty in [Type::int_literal(1), Type::object()] {
