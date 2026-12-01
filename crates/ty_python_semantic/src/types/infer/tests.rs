@@ -1396,6 +1396,32 @@ fn editing_a_deletion_in_a_loop_updates_boundness() -> anyhow::Result<()> {
 }
 
 #[test]
+fn imported_literal_tracks_changes_across_revisions() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_file("/src/main.py", "from other import value")?;
+    let main = system_path_to_file(&db, "/src/main.py")?;
+
+    for literal in [
+        "9223372036854775807",
+        r#""first""#,
+        "-4294967297",
+        r#""second""#,
+        r#""first""#,
+    ] {
+        db.write_file(
+            "/src/other.py",
+            format!("from typing import Literal\nvalue: Literal[{literal}] = {literal}"),
+        )?;
+        let ty = global_symbol(&db, main, "value").place.expect_type();
+        assert_eq!(
+            ty.display(&db, &db.program_environment()).to_string(),
+            format!("Literal[{literal}]")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn dependency_public_symbol_type_change() -> anyhow::Result<()> {
     let mut db = setup_db();
 

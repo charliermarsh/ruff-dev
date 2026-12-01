@@ -17,6 +17,34 @@ use ty_python_core::program::Program;
 use ty_python_core::{ProgramFile, TestProgramDb as _};
 
 #[test]
+fn packed_id_preserves_bound_and_generation() {
+    let db = setup_db();
+    let slot = StringLiteralType::new(&db, "marker").as_id();
+    let id = slot.with_generation(u32::MAX);
+    let packed = TypeIngredientId(id);
+    assert_eq!(packed.as_id(), id);
+    assert_ne!(packed, TypeIngredientId(id.with_generation(0)));
+
+    let marker = DivergentType {
+        flags: DivergentFlags::FROM_TYPE_ALIAS,
+        ..DivergentType::new(id)
+    };
+    assert!(!marker.same_marker(DivergentType::new(id.with_generation(0))));
+    assert_eq!(marker.materialization_kind(), None);
+    let mut materialized = marker;
+    for kind in [
+        MaterializationKind::Top,
+        MaterializationKind::Bottom,
+        MaterializationKind::Top,
+    ] {
+        materialized = materialized.materialized(kind);
+        assert!(materialized.flags.contains(DivergentFlags::FROM_TYPE_ALIAS));
+        assert!(materialized.same_marker(marker));
+        assert_eq!(materialized.materialization_kind(), Some(kind));
+    }
+}
+
+#[test]
 fn member_lookup_result_size() {
     // Property diagnostics must not enlarge every cached member lookup.
     assert_eq!(
