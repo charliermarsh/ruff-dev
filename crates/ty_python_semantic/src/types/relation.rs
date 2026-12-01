@@ -687,16 +687,84 @@ impl<'db> Type<'db> {
         fn is_constraint_set_subtype_of_impl<'db>(db: &'db dyn Db, types: TypePair<'db>) -> bool {
             let env = ProgramEnvironment::from_program(types.program(db));
             let constraints = ConstraintSetBuilder::new();
-            types
-                .first(db)
+            let source = types.first(db);
+            let target = types.second(db);
+            if let (Type::Callable(left), Type::Callable(right)) = (source, target)
+                && left.kind(db) == CallableTypeKind::ParamSpecValue
+                && right.kind(db) == CallableTypeKind::ParamSpecValue
+                && left.signatures(db).overloads.len() > 1
+                && right.signatures(db).overloads.len() > 1
+            {
+                return captured_overloads_are_subtype(db, &env, &constraints, left, right);
+            }
+            source
                 .when_constraint_set_subtype_of(
                     db,
                     &env,
-                    types.second(db),
+                    target,
                     constraints.unlimited(),
                     TypeVarSet::All,
                 )
                 .is_always_satisfied_in_isolation(db, &env)
+        }
+
+        fn captured_overloads_are_subtype<'db>(
+            db: &'db dyn Db,
+            env: &ProgramEnvironment<'db>,
+            constraints: &ConstraintSetBuilder<'db>,
+            source: CallableType<'db>,
+            target: CallableType<'db>,
+        ) -> bool {
+            let relation = HasRelationToVisitor::default(constraints);
+            let disjointness = IsDisjointVisitor::default(constraints);
+            let signatures = SignatureRelationVisitor::default();
+            let mapping = ApplyTypeMappingVisitor::new(env);
+            let checker = TypeRelationChecker {
+                typevar_evaluation: TypeVarEvaluation::Lazy,
+                ..TypeRelationChecker::subtyping(
+                    env,
+                    constraints.unlimited(),
+                    TypeVarSet::All,
+                    &relation,
+                    &disjointness,
+                    &signatures,
+                    &mapping,
+                )
+            };
+            // Neither list can be a single bare ParamSpec. As in check_callable_overloads,
+            // every target must match at least one source. Preserve the shared recursion
+            // guard, visitors and order of the comparisons.
+            let when = checker.with_recursion_guard(
+                db,
+                Type::Callable(source),
+                Type::Callable(target),
+                || {
+                    let mut unconditional = true;
+                    let sources = &source.signatures(db).overloads;
+                    target.signatures(db).overloads.iter().when_all(
+                        db,
+                        checker.constraints,
+                        |signature| {
+                            let when = checker.check_callable_signature_pair_inner(
+                                db,
+                                sources,
+                                std::slice::from_ref(signature),
+                            );
+                            // At the first conditional match, its constraints are the entire
+                            // conjunction so far. A counterexample already disproves universal
+                            // subtyping. Only this isolated query can discard those constraints.
+                            if unconditional && !when.is_trivially_always_satisfied() {
+                                if when.has_all_negative_counterexample(db) {
+                                    return checker.never();
+                                }
+                                unconditional = false;
+                            }
+                            when
+                        },
+                    )
+                },
+            );
+            when.is_always_satisfied_in_isolation(db, env)
         }
 
         is_constraint_set_subtype_of_impl(db, TypePair::new(db, env.program(db), self, target))

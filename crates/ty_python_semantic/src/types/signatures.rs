@@ -2782,7 +2782,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
 
     /// Implementation of subtyping and assignability between two, possible overloaded, callable
     /// types.
-    fn check_callable_signature_pair_inner(
+    pub(super) fn check_callable_signature_pair_inner(
         &self,
         db: &'db dyn Db,
         source_overloads: &[Signature<'db>],
