@@ -3666,11 +3666,12 @@ impl<'db> OverloadFilterCandidate<'db> {
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         index: usize,
+        protocol_exclusions: &mut FxHashMap<ProtocolInstanceType<'db>, bool>,
     ) -> bool {
         let Some(slot) = self.slots.get(index) else {
             return false;
         };
-        let excludes_object = |ty| match ty {
+        let mut excludes_object = |ty| match ty {
             Type::LiteralValue(_)
             | Type::ClassLiteral(_)
             | Type::GenericAlias(_)
@@ -3678,8 +3679,15 @@ impl<'db> OverloadFilterCandidate<'db> {
             | Type::TypedDict(_) => true,
             Type::NominalInstance(instance) => !instance.is_object(),
             Type::ProtocolInstance(protocol) => {
-                !has_all_protocol_members_defined(db, env, Type::object(), Type::object(), protocol)
-                    || Self::class_property_excludes_object(db, env, protocol)
+                *protocol_exclusions.entry(protocol).or_insert_with(|| {
+                    !has_all_protocol_members_defined(
+                        db,
+                        env,
+                        Type::object(),
+                        Type::object(),
+                        protocol,
+                    ) || Self::class_property_excludes_object(db, env, protocol)
+                })
             }
             _ => false,
         };
@@ -3688,6 +3696,32 @@ impl<'db> OverloadFilterCandidate<'db> {
             ty => excludes_object(ty),
         }
     }
+}
+
+/// The candidates stay fixed when contextual inference changes the argument types.
+/// Each search sees progressively longer prefixes, so it can stop at the first match.
+enum PrefixSearch {
+    SearchingFrom(usize),
+    Found(usize),
+}
+
+impl PrefixSearch {
+    fn find(&mut self, end: usize, mut matches: impl FnMut(usize) -> bool) -> Option<usize> {
+        match *self {
+            Self::Found(index) => Some(index),
+            Self::SearchingFrom(start) => {
+                let first = (start..end).find(|&index| matches(index));
+                *self = first.map_or(Self::SearchingFrom(end), Self::Found);
+                first
+            }
+        }
+    }
+}
+
+struct OverloadParameter<'db> {
+    union: UnionBuilder<'db>,
+    first_possible_object: PrefixSearch,
+    first_universal: PrefixSearch,
 }
 
 /// The specialized argument and parameter types that affect step 5 of overload resolution.
@@ -3727,14 +3761,15 @@ impl<'db> OverloadFilter<'db> {
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
-        group: std::ops::Range<usize>,
+        group: Range<usize>,
         arguments: &TupleSpec<'db>,
-        max_slot_count: usize,
+        parameters: &mut [OverloadParameter<'db>],
+        protocol_exclusions: &mut FxHashMap<ProtocolInstanceType<'db>, bool>,
     ) -> Option<usize> {
         // Both tuples omit empty slots. If every argument slot is present, a prefix that
         // omits a parameter slot fails on length, and all other prefixes align by index.
         let arguments = arguments.fixed_elements();
-        if arguments.len() != max_slot_count {
+        if arguments.len() != parameters.len() {
             return None;
         }
 
@@ -3754,9 +3789,11 @@ impl<'db> OverloadFilter<'db> {
             if !contains_object {
                 continue;
             }
-            let Some(first) = candidates
-                .iter()
-                .position(|candidate| !candidate.excludes_object_at(db, env, index))
+            let Some(first) = parameters[index]
+                .first_possible_object
+                .find(group.end, |i| {
+                    !candidates[i].excludes_object_at(db, env, index, protocol_exclusions)
+                })
             else {
                 return Some(group.end + 1);
             };
@@ -3770,16 +3807,21 @@ impl<'db> OverloadFilter<'db> {
         // A dynamic arm survives redundancy reduction unless another dynamic
         // type or `object` takes its place. A divergent cycle marker is provisional.
         let universal = |ty: &Type<'db>| ty.is_non_divergent_dynamic() || ty.is_object();
-        (0..max_slot_count)
-            .all(|index| {
-                candidates[..lower_bound].iter().any(|candidate| {
-                    candidate.slots.get(index).is_some_and(|slot| {
-                        match slot.parameter.expand_top_level_aliases(db, env) {
-                            Type::Union(union) => union.elements(db).iter().any(universal),
-                            ty => universal(&ty),
-                        }
+        parameters
+            .iter_mut()
+            .enumerate()
+            .all(|(index, parameter)| {
+                parameter
+                    .first_universal
+                    .find(lower_bound, |i| {
+                        candidates[i].slots.get(index).is_some_and(|slot| {
+                            match slot.parameter.expand_top_level_aliases(db, env) {
+                                Type::Union(union) => union.elements(db).iter().any(universal),
+                                ty => universal(&ty),
+                            }
+                        })
                     })
-                })
+                    .is_some()
             })
             .then_some(lower_bound)
     }
@@ -3795,9 +3837,16 @@ impl<'db> OverloadFilter<'db> {
 
         // Each overload adds its parameter types to the same prefix. Keep the builders so
         // earlier parameters don't need to be compared for redundancy again at every step.
-        let mut union_parameter_types = std::iter::repeat_with(|| UnionBuilder::new(db, env))
-            .take(max_slot_count)
+        let mut parameters = (0..max_slot_count)
+            .map(|_| OverloadParameter {
+                union: UnionBuilder::new(db, env),
+                first_possible_object: PrefixSearch::SearchingFrom(0),
+                first_universal: PrefixSearch::SearchingFrom(0),
+            })
             .collect::<Vec<_>>();
+        // Reading a protocol property can itself build a union of overloaded getter returns.
+        // Share that work across candidates, but recompute it on each cycle iteration.
+        let mut protocol_exclusions = FxHashMap::default();
 
         // Variadic contributions come from the entire candidate set. Only the ordinary
         // argument types can change between prefixes, through contextual inference.
@@ -3840,7 +3889,8 @@ impl<'db> OverloadFilter<'db> {
                 env,
                 prefix_len..end,
                 &argument_types,
-                max_slot_count,
+                &mut parameters,
+                &mut protocol_exclusions,
             ) {
                 if prefix <= end {
                     return prefix;
@@ -3855,8 +3905,8 @@ impl<'db> OverloadFilter<'db> {
                 prefix_len += 1;
                 // Catch up in declaration order if we skipped any earlier groups.
                 for candidate in &candidates[built..prefix_len] {
-                    for (builder, slot) in union_parameter_types.iter_mut().zip(&candidate.slots) {
-                        builder.add_in_place(slot.parameter);
+                    for (parameter, slot) in parameters.iter_mut().zip(&candidate.slots) {
+                        parameter.union.add_in_place(slot.parameter);
                     }
                 }
                 built = prefix_len;
@@ -3864,11 +3914,10 @@ impl<'db> OverloadFilter<'db> {
                 let parameter_types = Type::heterogeneous_tuple(
                     db,
                     env,
-                    union_parameter_types
+                    parameters
                         .iter()
-                        .filter(|builder| !builder.is_empty())
-                        .cloned()
-                        .map(UnionBuilder::build),
+                        .filter(|parameter| !parameter.union.is_empty())
+                        .map(|parameter| parameter.union.clone().build()),
                 );
 
                 let inferable = current.inferable;

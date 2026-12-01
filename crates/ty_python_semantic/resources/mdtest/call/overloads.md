@@ -1725,6 +1725,36 @@ def f(x: Any):
         reveal_type(carry(x, [], x))  # revealed: int
 ```
 
+### Finding the first covering prefix across multiple argument contexts
+
+The empty list gets a different type in each of the first three overloads. The first two overloads
+only accept bytes and callables for `x`. The third accepts any `x`, and the first already accepts
+any `y`. These three overloads agree on the first tuple element, and the fallback is excluded.
+
+`api.pyi`:
+
+```pyi
+from collections.abc import Callable
+from typing import Any, overload
+
+@overload
+def select(x: bytes, y: object) -> tuple[int, int]: ...
+@overload
+def select(x: Callable[..., int], y: list[int]) -> tuple[int, int]: ...
+@overload
+def select(x: Any, y: list[str]) -> tuple[int, str]: ...
+@overload
+def select(x: object, y: object) -> object: ...
+```
+
+```py
+from typing import Any
+from api import select
+
+def f(x: Any):
+    reveal_type(select(x, []))  # revealed: tuple[int, Unknown]
+```
+
 ### Protocols that constrain the class of an instance
 
 Both protocols require an attribute present on every object. Only the broader property accepts the
