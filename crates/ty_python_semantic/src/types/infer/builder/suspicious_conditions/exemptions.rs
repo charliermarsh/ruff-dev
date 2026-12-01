@@ -6,7 +6,9 @@
 //! may be fixed for the configured environment while still serving a purpose in code that is
 //! designed to support multiple environments.
 
-use ruff_db::parsed::parsed_module;
+use std::ops::ControlFlow;
+
+use ruff_db::parsed::{ParsedModuleRef, parsed_module};
 use ruff_python_ast::{self as ast, helpers::any_over_expr, name::Name};
 use rustc_hash::FxHashMap;
 use ty_module_resolver::{KnownModule, file_to_module};
@@ -691,111 +693,11 @@ fn definition_contains_special_cased_condition<'db>(
     definition: Definition<'db>,
 ) -> bool {
     let module = parsed_module(db, definition.python_file(db)).load(db);
-    let definition_kind = definition.kind(db);
-    let file = definition.file(db);
     let program_file = definition.program_file(db);
-
-    let in_known_module = |known| {
-        file_to_module(db, program_file.resolver_file(db))
-            .is_some_and(|module| module.is_known(db, known))
+    let source_expression = match condition_source(db, program_file, definition, &module) {
+        ControlFlow::Break(result) => return result,
+        ControlFlow::Continue(source) => source,
     };
-
-    if let DefinitionKind::AnnotatedAssignment(annotated_assignment) = definition_kind
-        && file.is_stub(db)
-        && let ast::Expr::Name(ast::ExprName { id, .. }) = annotated_assignment.target(&module)
-    {
-        match &**id {
-            "version_info" | "platform" if in_known_module(KnownModule::Sys) => {
-                return true;
-            }
-            "name" if in_known_module(KnownModule::Os) => {
-                return true;
-            }
-            "TYPE_CHECKING" if in_known_module(KnownModule::Typing) => {
-                return true;
-            }
-            _ => {}
-        }
-    }
-
-    let source_expression = match definition_kind {
-        DefinitionKind::Assignment(assignment) => Some(assignment.value(&module)),
-        DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(&module),
-        DefinitionKind::NamedExpression(named) => Some(&*named.node(&module).value),
-        DefinitionKind::For(for_statement) => Some(for_statement.iterable(&module)),
-        DefinitionKind::Comprehension(comprehension) => Some(comprehension.iterable(&module)),
-        DefinitionKind::WithItem(with_item) => Some(with_item.context_expr(&module)),
-        DefinitionKind::MatchPattern(pattern) => {
-            Some(pattern.predicate().subject(db).node_ref(db).node(&module))
-        }
-        DefinitionKind::LoopHeader(header) => {
-            let use_def = use_def_map(db, definition.scope(db));
-            return use_def
-                .loop_header(header.loop_header_id())
-                .bindings_for_place(header.place())
-                .filter(|binding| {
-                    binding.reachability_constraint()
-                        != ScopedReachabilityConstraintId::ALWAYS_FALSE
-                })
-                .filter_map(|binding| use_def.definition(binding.binding()).definition())
-                .any(|source| {
-                    resolved_condition_definition_info(db, source).contains_special_cased_condition
-                });
-        }
-        DefinitionKind::NestedBindings(nested) => {
-            return nested
-                .visible_binding_sources(
-                    semantic_index(db, program_file),
-                    definition.file_scope(db),
-                )
-                .any(|bindings| {
-                    ConditionDefinitionInfo::from_bindings(db, bindings)
-                        .contains_special_cased_condition
-                });
-        }
-        DefinitionKind::AugmentedAssignment(assignment) => {
-            let assignment = assignment.node(&module);
-            if place_condition_definition_info(db, program_file, &assignment.target, |expr| {
-                infer_definition_types(db, definition).expression_type(expr)
-            })
-            .contains_special_cased_condition
-            {
-                return true;
-            }
-            Some(&*assignment.value)
-        }
-        DefinitionKind::Import(_)
-        | DefinitionKind::ImportFrom(_)
-        | DefinitionKind::ImportFromSubmodule(_)
-        | DefinitionKind::StarImport(_)
-        | DefinitionKind::Function(_)
-        | DefinitionKind::Class(_)
-        | DefinitionKind::TypeAlias(_)
-        | DefinitionKind::DictKeyAssignment(_)
-        | DefinitionKind::Parameter(_)
-        | DefinitionKind::LambdaParameter(_)
-        | DefinitionKind::ExceptHandler(_)
-        | DefinitionKind::TypeVar(_)
-        | DefinitionKind::ParamSpec(_)
-        | DefinitionKind::TypeVarTuple(_) => None,
-    };
-    let Some(source_expression) = source_expression else {
-        return false;
-    };
-
-    // A version guard can select a different function signature without changing the fact that
-    // the function object is always truthy. Only definitions with a source expression above
-    // inherit the provenance of their guards.
-    if definition.has_folded_environment_guard(db, &module) {
-        return true;
-    }
-    let reachability = definition_reachability(db, definition.scope(db), definition.place(db))
-        .get(&definition)
-        .copied()
-        .unwrap_or(ScopedReachabilityConstraintId::ALWAYS_TRUE);
-    if reachability_contains_special_cased_condition(db, definition.scope(db), reachability) {
-        return true;
-    }
 
     // Binding inference does not always retain the source expression's types: unpacked targets
     // share a source, and a comprehension's first iterable belongs to the enclosing scope.
@@ -819,6 +721,128 @@ fn definition_contains_special_cased_condition<'db>(
             }
         })
     })
+}
+
+// Finish checking the guard and resolving the source before recursively
+// following assignments. Those lookups need space only for the current node.
+#[inline(never)]
+fn condition_source<'ast, 'db>(
+    db: &'db dyn Db,
+    program_file: ProgramFile<'db>,
+    definition: Definition<'db>,
+    module: &'ast ParsedModuleRef,
+) -> ControlFlow<bool, &'ast ast::Expr> {
+    let definition_kind = definition.kind(db);
+    let file = definition.file(db);
+
+    let in_known_module = |known| {
+        file_to_module(db, program_file.resolver_file(db))
+            .is_some_and(|module| module.is_known(db, known))
+    };
+
+    if let DefinitionKind::AnnotatedAssignment(annotated_assignment) = definition_kind
+        && file.is_stub(db)
+        && let ast::Expr::Name(ast::ExprName { id, .. }) = annotated_assignment.target(module)
+    {
+        match &**id {
+            "version_info" | "platform" if in_known_module(KnownModule::Sys) => {
+                return ControlFlow::Break(true);
+            }
+            "name" if in_known_module(KnownModule::Os) => {
+                return ControlFlow::Break(true);
+            }
+            "TYPE_CHECKING" if in_known_module(KnownModule::Typing) => {
+                return ControlFlow::Break(true);
+            }
+            _ => {}
+        }
+    }
+
+    let source_expression = match definition_kind {
+        DefinitionKind::Assignment(assignment) => Some(assignment.value(module)),
+        DefinitionKind::AnnotatedAssignment(assignment) => assignment.value(module),
+        DefinitionKind::NamedExpression(named) => Some(&*named.node(module).value),
+        DefinitionKind::For(for_statement) => Some(for_statement.iterable(module)),
+        DefinitionKind::Comprehension(comprehension) => Some(comprehension.iterable(module)),
+        DefinitionKind::WithItem(with_item) => Some(with_item.context_expr(module)),
+        DefinitionKind::MatchPattern(pattern) => {
+            Some(pattern.predicate().subject(db).node_ref(db).node(module))
+        }
+        DefinitionKind::LoopHeader(header) => {
+            let use_def = use_def_map(db, definition.scope(db));
+            return ControlFlow::Break(
+                use_def
+                    .loop_header(header.loop_header_id())
+                    .bindings_for_place(header.place())
+                    .filter(|binding| {
+                        binding.reachability_constraint()
+                            != ScopedReachabilityConstraintId::ALWAYS_FALSE
+                    })
+                    .filter_map(|binding| use_def.definition(binding.binding()).definition())
+                    .any(|source| {
+                        resolved_condition_definition_info(db, source)
+                            .contains_special_cased_condition
+                    }),
+            );
+        }
+        DefinitionKind::NestedBindings(nested) => {
+            return ControlFlow::Break(
+                nested
+                    .visible_binding_sources(
+                        semantic_index(db, program_file),
+                        definition.file_scope(db),
+                    )
+                    .any(|bindings| {
+                        ConditionDefinitionInfo::from_bindings(db, bindings)
+                            .contains_special_cased_condition
+                    }),
+            );
+        }
+        DefinitionKind::AugmentedAssignment(assignment) => {
+            let assignment = assignment.node(module);
+            if place_condition_definition_info(db, program_file, &assignment.target, |expr| {
+                infer_definition_types(db, definition).expression_type(expr)
+            })
+            .contains_special_cased_condition
+            {
+                return ControlFlow::Break(true);
+            }
+            Some(&*assignment.value)
+        }
+        DefinitionKind::Import(_)
+        | DefinitionKind::ImportFrom(_)
+        | DefinitionKind::ImportFromSubmodule(_)
+        | DefinitionKind::StarImport(_)
+        | DefinitionKind::Function(_)
+        | DefinitionKind::Class(_)
+        | DefinitionKind::TypeAlias(_)
+        | DefinitionKind::DictKeyAssignment(_)
+        | DefinitionKind::Parameter(_)
+        | DefinitionKind::LambdaParameter(_)
+        | DefinitionKind::ExceptHandler(_)
+        | DefinitionKind::TypeVar(_)
+        | DefinitionKind::ParamSpec(_)
+        | DefinitionKind::TypeVarTuple(_) => None,
+    };
+    let Some(source_expression) = source_expression else {
+        return ControlFlow::Break(false);
+    };
+
+    // A version guard can select a different function signature without changing the fact that
+    // the function object is always truthy. Only definitions with a source expression above
+    // inherit the provenance of their guards.
+    if definition.has_folded_environment_guard(db, module) {
+        return ControlFlow::Break(true);
+    }
+    let reachability = definition_reachability(db, definition.scope(db), definition.place(db))
+        .get(&definition)
+        .copied()
+        .unwrap_or(ScopedReachabilityConstraintId::ALWAYS_TRUE);
+    if reachability_contains_special_cased_condition(db, definition.scope(db), reachability) {
+        return ControlFlow::Break(true);
+    }
+
+    ControlFlow::Continue(source_expression)
 }
 
 /// Summarize environment provenance for a reachability node and all its descendants.

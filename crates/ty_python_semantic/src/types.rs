@@ -10222,6 +10222,34 @@ impl<'db> Type<'db> {
         self.apply_type_mapping_impl(db, type_mapping, tcx, &ApplyTypeMappingVisitor::new(env))
     }
 
+    // Resolving a definition and walking its enclosing scopes is only needed for
+    // local type generalization. Keep that work off the recursive mapping stack.
+    #[inline(never)]
+    fn has_local_definition(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        scope: ScopeId<'db>,
+    ) -> bool {
+        let definition = match self {
+            Type::ClassLiteral(class) => class.definition(db),
+            Type::GenericAlias(alias) => ClassLiteral::from(alias.origin(db)).definition(db),
+            Type::NominalInstance(instance) => instance.class_literal(db, env).definition(db),
+            Type::SubclassOf(subclass) => match subclass.subclass_of() {
+                SubclassOfInner::Class(class) => class.class_literal(db).definition(db),
+                _ => None,
+            },
+            Type::FunctionLiteral(function) => Some(function.definition(db)),
+            _ => None,
+        };
+        definition.is_some_and(|definition| {
+            definition.program_file(db) == scope.program_file(db)
+                && semantic_index(db, scope.program_file(db))
+                    .ancestor_scopes(definition.file_scope(db))
+                    .any(|(id, _)| id == scope.file_scope_id(db))
+        })
+    }
+
     fn apply_type_mapping_impl<'a>(
         self,
         db: &'db dyn Db,
@@ -10233,37 +10261,10 @@ impl<'db> Type<'db> {
         // the enclosing callable (e.g., the return type of `Callable[P, Callable[P, None]]`).
         let underlying = type_mapping.without_bindings();
         let type_mapping = underlying.as_ref().unwrap_or(type_mapping);
-        if let TypeMapping::GeneralizeLocalTypes(scope) = type_mapping {
-            let is_local = |definition: Definition<'db>| {
-                definition.program_file(db) == scope.program_file(db)
-                    && semantic_index(db, scope.program_file(db))
-                        .ancestor_scopes(definition.file_scope(db))
-                        .any(|(id, _)| id == scope.file_scope_id(db))
-            };
-
-            let class = match self {
-                Type::ClassLiteral(class) => Some(class),
-                Type::GenericAlias(alias) => Some(alias.origin(db).into()),
-                Type::NominalInstance(instance) => Some(instance.class_literal(db, visitor.env)),
-                Type::SubclassOf(subclass) => match subclass.subclass_of() {
-                    SubclassOfInner::Class(class) => Some(class.class_literal(db)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if class
-                .and_then(|class| class.definition(db))
-                .is_some_and(is_local)
-            {
-                // See doc comment for `TypeMapping::GeneralizeLocalTypes`: we might want to
-                // create a synthetic protocol that represents the local class, instead of
-                // returning `Unknown`.
-                return Type::unknown();
-            }
-
-            if let Type::FunctionLiteral(function) = self
-                && is_local(function.definition(db))
-            {
+        if let TypeMapping::GeneralizeLocalTypes(scope) = type_mapping
+            && self.has_local_definition(db, visitor.env, *scope)
+        {
+            if let Type::FunctionLiteral(function) = self {
                 // Preserve the signature, but not the identity of a function object.
                 return visitor.visit(db, self, type_mapping, || {
                     Type::Callable(CallableType::new(
@@ -10276,6 +10277,10 @@ impl<'db> Type<'db> {
                     .apply_type_mapping_impl(db, type_mapping, tcx, visitor)
                 });
             }
+
+            // See `TypeMapping::GeneralizeLocalTypes`: we might want to create a
+            // synthetic protocol that represents the local class instead.
+            return Type::unknown();
         }
 
         // If we are binding `typing.Self`, and this type is what we are binding `Self` to, return

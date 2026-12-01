@@ -1525,14 +1525,27 @@ impl<'db> Specialization<'db> {
         if specialization_unchanged {
             self
         } else {
-            Specialization::new(
-                db,
-                self.generic_context(db),
-                types,
-                new_materialization_kind,
-                tuple_inner,
-            )
+            self.intern_mapped_types(db, types, new_materialization_kind, tuple_inner)
         }
+    }
+
+    // Interning can use a sizable temporary buffer. Only reserve space for
+    // it after mapping the nested type arguments.
+    #[inline(never)]
+    fn intern_mapped_types(
+        self,
+        db: &'db dyn Db,
+        types: Cow<'db, [Type<'db>]>,
+        materialization_kind: Option<MaterializationKind>,
+        tuple_inner: Option<TupleType<'db>>,
+    ) -> Self {
+        Self::new(
+            db,
+            self.generic_context(db),
+            types,
+            materialization_kind,
+            tuple_inner,
+        )
     }
 
     /// Applies an optional specialization to this specialization.
@@ -1676,13 +1689,7 @@ impl<'db> Specialization<'db> {
         if specialization_unchanged {
             self
         } else {
-            Specialization::new(
-                db,
-                self.generic_context(db),
-                types,
-                new_materialization_kind,
-                tuple_inner,
-            )
+            self.intern_mapped_types(db, types, new_materialization_kind, tuple_inner)
         }
     }
 
