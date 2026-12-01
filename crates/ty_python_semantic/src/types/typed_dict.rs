@@ -23,9 +23,10 @@ use super::diagnostic::{
 };
 use super::infer::{TypeExpressionFlags, infer_deferred_types};
 use super::{
-    ApplyTypeMappingVisitor, BoundTypeVarIdentity, ErrorContext, IntersectionType, Type,
-    TypeMapping, TypeQualifiers, TypeVarVariance, UnionBuilder, VarianceInferable, VarianceTerm,
-    definition_expression_annotation, definition_expression_type, visitor,
+    ApplyTypeMappingVisitor, BoundTypeVarIdentity, ErrorContext, IntersectionType,
+    StringLiteralType, Type, TypeMapping, TypeQualifiers, TypeVarVariance, UnionBuilder,
+    VarianceInferable, VarianceTerm, definition_expression_annotation, definition_expression_type,
+    visitor,
 };
 use crate::types::TypeContext;
 use crate::types::TypeDefinition;
@@ -261,6 +262,63 @@ impl<'db> TypedDictType<'db> {
                 )))
             }
         }
+    }
+
+    /// Can different tags rule out both subtype directions between these lower bounds?
+    ///
+    /// Only consider non-generic classes, whose bottom materializations are unchanged.
+    /// A required field must be present in both schemas and its type must be a subtype
+    /// of the target field type, even for read-only fields. Preserve the nominal check
+    /// that precedes structural comparison, including for invalid field overrides.
+    pub(super) fn has_incompatible_tags(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        other: Self,
+    ) -> bool {
+        let (
+            Self::Class(left @ ClassType::NonGeneric(_)),
+            Self::Class(right @ ClassType::NonGeneric(_)),
+        ) = (self, other)
+        else {
+            return false;
+        };
+
+        // A class can contribute lower bounds to many different constraint pairs.
+        // Look for a possible tag once per class, including when no such field exists.
+        #[salsa::tracked(
+            returns(ref),
+            cycle_initial=|_, _, _, _| None,
+            heap_size=ruff_memory_usage::heap_size,
+        )]
+        fn required_tag<'db>(
+            db: &'db dyn Db,
+            class: ClassType<'db>,
+        ) -> Option<(Name, StringLiteralType<'db>)> {
+            TypedDictType::Class(class)
+                .items(db)
+                .iter()
+                .filter(|(_, field)| field.is_required())
+                .find_map(|(name, field)| {
+                    field
+                        .declared_ty
+                        .as_string_literal()
+                        .map(|tag| (name.clone(), tag))
+                })
+        }
+
+        if left == right
+            || left.is_subclass_of(db, env, right)
+            || right.is_subclass_of(db, env, left)
+        {
+            return false;
+        }
+
+        matches!(
+            (required_tag(db, left), required_tag(db, right)),
+            (Some((name, tag)), Some((other_name, other_tag)))
+                if name == other_name && tag != other_tag
+        )
     }
 
     pub(crate) fn defining_class(self) -> Option<ClassType<'db>> {

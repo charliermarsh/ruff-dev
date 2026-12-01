@@ -1515,6 +1515,16 @@ impl<'db> ConcreteLowerBound<'db> {
         let lower = self.bound.bottom_materialization(db, env);
         let other_lower = other.bound.bottom_materialization(db, env);
 
+        // Distinct TypedDicts stay separate in a union. Conflicting required tags
+        // also rule out both implications without comparing possibly recursive fields.
+        if let (Type::TypedDict(left), Type::TypedDict(right)) = (lower, other_lower)
+            && self.bound == lower
+            && other.bound == other_lower
+            && left.has_incompatible_tags(db, env, right)
+        {
+            return;
+        }
+
         // (β ≤ α) ⇒ ((α ≤ T) ⇒ (β ≤ T))
         if other_lower.is_constraint_set_subtype_of(db, env, lower) {
             map.add_single_implication(self.into(), other.into());
@@ -2207,6 +2217,7 @@ mod tests {
     use super::*;
 
     use crate::db::tests::{TestDb, setup_db};
+    use crate::place::global_symbol;
     use crate::types::generics::GenericContext;
     use crate::types::signatures::{CallableSignature, Parameter, Parameters, Signature};
     use crate::types::typevar::{
@@ -2216,7 +2227,10 @@ mod tests {
     use crate::types::{
         BoundTypeVarInstance, CallableType, KnownClass, SubclassOfType, TypeVarVariance,
     };
+    use ruff_db::files::system_path_to_file;
+    use ruff_db::system::DbWithWritableSystem;
     use ruff_python_ast::name::Name;
+    use ty_python_core::ProgramFile;
 
     fn create_typevar<'db>(db: &'db TestDb, name: &'static str) -> BoundTypeVarInstance<'db> {
         BoundTypeVarInstance::synthetic(
@@ -2243,6 +2257,57 @@ mod tests {
             Parameters::standard([Parameter::positional_only(None).with_annotated_type(parameter)]),
             Type::unknown(),
         )
+    }
+
+    #[test]
+    fn typed_dict_lower_bounds_track_changes_to_required_tags() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        // An invalid redeclaration on a subclass still leaves the nominal subtype in place.
+        for (base, tag, implies) in [
+            ("TypedDict", "b", false),
+            ("TypedDict", "a", true),
+            ("A", "b", true),
+            ("TypedDict", "b", false),
+        ] {
+            db.write_file(
+                "/src/models.py",
+                &format!(
+                    r#"
+from typing import Literal, TypedDict
+
+class A(TypedDict):
+    child: "A"
+    kind: Literal["a"]
+
+class B({base}):
+    child: "B"
+    kind: Literal["{tag}"]
+"#
+                ),
+            )?;
+            let db = &db;
+            let env = db.program_environment();
+            let file = system_path_to_file(db, "/src/models.py")?;
+            let file = ProgramFile::new(db, file, env.program(db));
+            let variable = create_typevar(db, "T");
+            let lower = |name| {
+                let ty = global_symbol(db, file, name)
+                    .place
+                    .expect_type()
+                    .to_instance_approximation(db, &env)
+                    .expect("expected a TypedDict class");
+                ConcreteLowerBound::new(ConstraintProvenance::INFERRED, variable, ty).into()
+            };
+            for (a, b) in [("A", "B"), ("B", "A")] {
+                let pair =
+                    SequentMap::for_constraint_pair(db, &env, lower(a), lower(b), TypeVarSet::All);
+                assert_eq!(
+                    pair.is_some_and(|map| map.all_sequents().next().is_some()),
+                    implies
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
