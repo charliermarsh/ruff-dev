@@ -3192,7 +3192,6 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             && self.source_type.is_stub()
             && self.semantic_checker.is_none()
             && !self.in_type_checking_block
-            && self.db.files().is_frozen()
         {
             let scope = self.current_scope();
             for (position, node) in nodes.enumerate() {

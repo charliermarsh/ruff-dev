@@ -1230,12 +1230,13 @@ mod tests {
     use crate::check_file_impl;
     use crate::db::Db as _;
     use crate::db::testing::TestDb;
-    use crate::{IncludeResult, ProjectMetadata};
+    use crate::{CheckMode, IncludeResult, ProjectMetadata};
     use ruff_db::files::system_path_to_file;
     use ruff_db::parsed::parsed_module;
     use ruff_db::source::source_text;
     use ruff_db::system::{DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemPathBuf};
     use ruff_db::testing::assert_function_query_was_not_run;
+    use salsa::Setter;
     use ty_python_core::semantic_index;
     use ty_python_semantic::Db as _;
     use ty_python_semantic::types::check_types;
@@ -1329,6 +1330,34 @@ mod tests {
         check_index(&db, true);
         project.close_file(&mut db, file);
         check_index(&db, false);
+        Ok(())
+    }
+
+    #[test]
+    fn closing_a_stub_preserves_edits_to_its_parameters() -> anyhow::Result<()> {
+        let mut db = TestDb::new(ProjectMetadata::new(
+            "test",
+            SystemPathBuf::from("/project"),
+        ));
+        let project = db.project();
+        project.set_check_mode(&mut db).to(CheckMode::OpenFiles);
+
+        let path = "/project/library.pyi";
+        db.write_file(path, "def f(x: int = ...) -> None: ...")?;
+        db.write_file("/project/main.py", "from library import f\nf()")?;
+        let stub = system_path_to_file(&db, path)?;
+        let main = system_path_to_file(&db, "/project/main.py")?;
+        project.open_file(&mut db, main);
+        assert!(db.check_file(main).is_empty());
+
+        project.open_file(&mut db, stub);
+        db.write_file(path, "def f(x: int) -> None: ...")?;
+        let diagnostics = db.check_file(main);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].id().as_str(), "missing-argument");
+
+        project.close_file(&mut db, stub);
+        assert_eq!(db.check_file(main), diagnostics);
         Ok(())
     }
 

@@ -1218,7 +1218,6 @@ mod tests {
     use std::{assert_matches, cell::Cell};
 
     use ruff_db::{
-        Db as _,
         files::{File, system_path_to_file, vendored_path_to_file},
         parsed::ParsedModuleRef,
         system::DbWithWritableSystem as _,
@@ -1697,18 +1696,17 @@ def f(a: str, /, b: str, c: int = 1, *args, d: int = 2, **kwargs):
     }
 
     #[test]
-    fn frozen_stub_parameters_have_consistent_definitions() {
-        check_frozen_stub_parameters(false);
+    fn deferred_stub_parameters_have_consistent_definitions() {
+        check_deferred_stub_parameters(false);
     }
 
     #[test]
-    fn frozen_stub_parameters_can_be_loaded_from_the_use_def_map_first() {
-        check_frozen_stub_parameters(true);
+    fn deferred_stub_parameters_can_be_loaded_from_the_use_def_map_first() {
+        check_deferred_stub_parameters(true);
     }
 
-    fn check_frozen_stub_parameters(map_first: bool) {
+    fn check_deferred_stub_parameters(map_first: bool) {
         let db = TestDbBuilder::new().build().unwrap();
-        db.files().freeze();
         let file = program_file(
             &db,
             vendored_path_to_file(&db, "stdlib/builtins.pyi").unwrap(),
