@@ -61,8 +61,11 @@ use ty_python_core::{
     ProgramFile, attribute_scopes,
     definition::{Definition, DefinitionKind, DefinitionState},
     place_table,
+    reachability_constraints::ScopedReachabilityConstraintId,
     scope::ScopeId,
-    semantic_index, use_def_map,
+    semantic_index,
+    symbol::ScopedSymbolId,
+    use_def_map,
 };
 
 /// Class-header facts used to decide whether the class can synthesize members.
@@ -1695,6 +1698,111 @@ impl<'db> StaticClassLiteral<'db> {
             })
     }
 
+    /// Skip synthesizing a factory only for a simple data model. A custom
+    /// constructor or computed default can recursively depend on the caller.
+    #[salsa::tracked(returns(copy))]
+    pub(in crate::types) fn has_declarative_fields(self, db: &'db dyn Db) -> bool {
+        let module = parsed_module(db, self.python_file(db)).load(db);
+        let class = self.node(db, &module);
+        class.decorator_list.is_empty()
+            && class.body.iter().all(|stmt| match stmt {
+                ast::Stmt::Expr(stmt) => stmt.value.is_string_literal_expr(),
+                ast::Stmt::AnnAssign(field) => {
+                    let Some(name) = field.target.as_name_expr() else {
+                        return false;
+                    };
+                    // Configuration is already part of the model's class metadata.
+                    if name.id == "model_config" {
+                        return true;
+                    }
+                    if !field.annotation.is_name_expr() {
+                        return false;
+                    }
+                    let Some(value) = field.value.as_deref() else {
+                        return true;
+                    };
+                    let Some(call) = value.as_call_expr() else {
+                        return value.is_literal_expr();
+                    };
+                    call.arguments.args.is_empty()
+                        && (call
+                            .arguments
+                            .find_keyword("default")
+                            .is_some_and(|arg| arg.value.is_literal_expr())
+                            || call
+                                .arguments
+                                .find_keyword("default_factory")
+                                .is_some_and(|arg| arg.value.is_name_expr()))
+                }
+                _ => false,
+            })
+    }
+
+    /// A single annotated declaration and its binding suffice for Pydantic
+    /// field membership. Metadata and defaults on other fields only matter
+    /// when synthesizing the constructor. Keep the full tracked query for
+    /// incremental checks and ambiguous declarations.
+    fn pydantic_field_definition(
+        self,
+        db: &'db dyn Db,
+        name: &str,
+        symbol: ScopedSymbolId,
+    ) -> Option<Definition<'db>> {
+        if !db.files().is_frozen()
+            || pydantic::is_private_attribute(name)
+            || name == "TYPE_CHECKING"
+            || !CodeGeneratorKind::from_static_class(db, self)
+                .is_some_and(CodeGeneratorKind::is_pydantic)
+        {
+            return None;
+        }
+        let scope = self.body_scope(db);
+        let use_def = use_def_map(db, scope);
+        let binding = use_def
+            .end_of_scope_symbol_bindings(symbol)
+            .single_unconstrained_binding()?;
+        let declaration = use_def
+            .end_of_scope_symbol_declarations(symbol)
+            .exactly_one()
+            .ok()?;
+        if use_def
+            .end_of_scope_imported_final_candidates(symbol.into())
+            .next()
+            .is_some()
+            || declaration.declaration.definition() != Some(binding)
+            || declaration.reachability_constraint != ScopedReachabilityConstraintId::ALWAYS_TRUE
+        {
+            return None;
+        }
+
+        matches!(binding.kind(db), DefinitionKind::AnnotatedAssignment(_)).then_some(binding)
+    }
+
+    /// A nested model field such as `child: Child = Field(default_factory=Child)`
+    /// has the same declared type on the class and its instances. Resolving a read
+    /// through the initializer can otherwise synthesize constructors for the whole
+    /// tree of nested models, even if no constructor is called.
+    fn nested_model_field(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        name: &str,
+        symbol: ScopedSymbolId,
+    ) -> Option<Member<'db>> {
+        let binding = self.pydantic_field_definition(db, name, symbol)?;
+        if db.should_check_file(self.file(db)) {
+            return None;
+        }
+        let ty = crate::types::infer::nested_model_annotation(db, binding)?;
+        if !ty.class_member(db, env, "__get__").place.is_undefined() {
+            return None;
+        }
+
+        Some(Member {
+            inner: Place::declared(ty).with_definition(binding).into(),
+        })
+    }
+
     /// Returns the inferred type of the class member named `name`. Only bound members
     /// or those marked as `ClassVars` are considered.
     ///
@@ -1781,7 +1889,10 @@ impl<'db> StaticClassLiteral<'db> {
 
         let sources = &namespace.sources;
         let symbol = sources.table.symbol_id(name);
-        let member = class_member_with_symbol(db, sources.scope, symbol).map_type(|ty| {
+        let member = symbol
+            .and_then(|id| self.nested_model_field(db, env, name, id))
+            .unwrap_or_else(|| class_member_with_symbol(db, sources.scope, symbol));
+        let member = member.map_type(|ty| {
             let ty = ty.freshen_member_for_owner_specialization(db, env, specialization);
             let ty = if name.starts_with("__") && name.ends_with("__") {
                 into_dunder_paramspec_callable(db, env, ty)
@@ -3353,6 +3464,10 @@ impl<'db> StaticClassLiteral<'db> {
         let table = &sources.table;
 
         if let Some(symbol_id) = table.symbol_id(name) {
+            if let Some(member) = self.nested_model_field(db, env, name, symbol_id) {
+                return member;
+            }
+
             // NamedTuple fields are modeled via synthesized descriptors on the class. Treating them
             // as instance attributes here causes inherited fields to leak through after a subclass
             // shadows the name with a normal class attribute.
@@ -3481,7 +3596,10 @@ impl<'db> StaticClassLiteral<'db> {
                         };
                         if let Place::Defined(implicit) = implicit.inner.place {
                             union_with_implicit(implicit)
-                        } else if self.is_own_dataclass_instance_field(db, name)
+                        } else if (self
+                            .pydantic_field_definition(db, name, symbol_id)
+                            .is_some()
+                            || self.is_own_dataclass_instance_field(db, name))
                             && declared_ty
                                 .class_member(db, env, "__get__")
                                 .place
