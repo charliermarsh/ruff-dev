@@ -139,6 +139,12 @@ pub struct Project {
     #[default]
     #[returns(copy)]
     force_exclude_flag: bool,
+
+    /// Whether this project only produces diagnostics for a one-shot CLI check.
+    /// Fixed at creation so no query can observe different indexing modes.
+    #[default]
+    #[returns(copy)]
+    diagnostics_only: bool,
 }
 
 /// A progress reporter.
@@ -217,6 +223,7 @@ impl Project {
         settings: Settings,
         program_settings: ProgramSettings,
         settings_diagnostics: Vec<OptionDiagnostic>,
+        diagnostics_only: bool,
     ) -> Self {
         program_settings.search_paths.try_register_static_roots(db);
 
@@ -227,6 +234,8 @@ impl Project {
             settings_diagnostics,
         )
         .durability(Durability::MEDIUM)
+        .diagnostics_only(diagnostics_only)
+        .diagnostics_only_durability(Durability::NEVER_CHANGE)
         .open_fileset_durability(Durability::LOW)
         .file_set_durability(Durability::LOW)
         .new(db)

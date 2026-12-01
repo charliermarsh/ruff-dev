@@ -134,7 +134,14 @@ impl<'db> Definition<'db> {
                 // An `elif` or `else` also depends on every preceding test in the chain.
                 if_elif_branches(stmt)
                     .take_while(|branch| branch.test.end() <= range.start())
-                    .any(|branch| environment_check(branch.test, version, platform).is_some())
+                    .any(|branch| {
+                        environment_check(branch.test, version, platform).is_some()
+                            || (matches!(branch.test, ast::Expr::BoolOp(_))
+                                && self
+                                    .program_file(db)
+                                    .stub_condition(db, branch.test)
+                                    .is_some())
+                    })
             })
     }
 

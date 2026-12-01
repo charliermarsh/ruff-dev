@@ -1,6 +1,6 @@
 use ruff_db::PythonFile;
 use ruff_db::files::File;
-use ruff_python_ast::PythonVersion;
+use ruff_python_ast::{self as ast, PythonVersion};
 use ty_module_resolver::{ResolverEnvironment, ResolverFile};
 
 use crate::{Db, program::Program};
@@ -84,6 +84,36 @@ impl<'db> ProgramFile<'db> {
     /// Returns the resolver key for this file.
     pub fn resolver_file(self, db: &'db dyn Db) -> ResolverFile<'db> {
         ResolverFile::new(db, self.file(db), self.resolver_environment(db))
+    }
+
+    /// Return the value of a test omitted from the index during branch selection.
+    /// A test that still has an expression needs ordinary inference.
+    pub fn folded_stub_test(self, db: &'db dyn Db, test: &ast::Expr) -> Option<crate::Truthiness> {
+        let value = self.stub_condition(db, test)?;
+        if crate::semantic_index(db, self).is_standalone_expression(test) {
+            return None;
+        }
+        Some(value.into())
+    }
+
+    /// Evaluate a side-effect-free condition in the bundled stubs for a one-shot
+    /// check. User code or third-party stubs can rebind `sys`.
+    pub(crate) fn stub_condition(self, db: &'db dyn Db, test: &ast::Expr) -> Option<bool> {
+        crate::builder::stub_condition(test, self.python_version(db), self.stub_platform(db)?)
+    }
+
+    pub(super) fn stub_platform(
+        self,
+        db: &'db dyn Db,
+    ) -> Option<&'db crate::platform::PythonPlatform> {
+        if !db.diagnostics_only() {
+            return None;
+        }
+        let file = self.file(db);
+        if !file.path(db).is_vendored_path() || !file.is_stub(db) {
+            return None;
+        }
+        Some(self.program(db).python_platform(db))
     }
 
     /// Returns the Python version associated with this file's program.

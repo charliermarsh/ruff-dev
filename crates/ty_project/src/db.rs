@@ -127,7 +127,19 @@ impl ProjectDatabase {
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
     {
-        Self::new(project_metadata, system, &FallibleStrategy)
+        Self::new(project_metadata, system, &FallibleStrategy, false)
+    }
+
+    /// Creates a database for one-shot CLI diagnostics only.
+    ///
+    /// Unlike a general database with frozen inputs, this can omit the internals
+    /// of inactive declarations from bundled stubs. Never use it to provide
+    /// editor features or answer queries about the stubs themselves.
+    pub fn for_diagnostics<S>(project_metadata: ProjectMetadata, system: S) -> anyhow::Result<Self>
+    where
+        S: System + 'static + Send + Sync + RefUnwindSafe,
+    {
+        Self::new(project_metadata, system, &FallibleStrategy, true)
     }
 
     /// Creates a new database, substituting default values for any misconfigured settings.
@@ -135,7 +147,7 @@ impl ProjectDatabase {
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
     {
-        let Ok(db) = Self::new(project_metadata, system, &UseDefaultStrategy);
+        let Ok(db) = Self::new(project_metadata, system, &UseDefaultStrategy, false);
         db
     }
 
@@ -168,6 +180,7 @@ impl ProjectDatabase {
         project_metadata: ProjectMetadata,
         system: S,
         strategy: &Strategy,
+        diagnostics_only: bool,
     ) -> Result<Self, Strategy::Error<anyhow::Error>>
     where
         S: System + 'static + Send + Sync + RefUnwindSafe,
@@ -225,6 +238,7 @@ impl ProjectDatabase {
             settings,
             program_settings,
             settings_diagnostics,
+            diagnostics_only,
         ));
 
         Ok(db)
@@ -667,6 +681,10 @@ impl SemanticDb for ProjectDatabase {
 
 #[salsa::db]
 impl ty_python_core::Db for ProjectDatabase {
+    fn diagnostics_only(&self) -> bool {
+        self.project().diagnostics_only(self)
+    }
+
     fn should_check_file(&self, file: File) -> bool {
         // Avoid creating a dependency on the `should_check_file` query for vendored files.
         if file.path(self).is_vendored_path() {
@@ -822,6 +840,7 @@ pub(crate) mod testing {
                 settings,
                 program_settings,
                 settings_diagnostics,
+                false,
             );
             db.project = Some(project);
             db
@@ -1110,6 +1129,51 @@ mod tests {
 
         assert_eq!(db.check().len(), 1);
 
+        Ok(())
+    }
+
+    #[test]
+    fn frozen_stub_guards_preserve_nested_exports_and_hints() -> anyhow::Result<()> {
+        for (frozen, diagnostics_only) in [(false, false), (true, false), (true, true)] {
+            for (version, available) in [("3.11", false), ("3.14", true)] {
+                let system = TestSystem::default();
+                let root = SystemPathBuf::from("/project");
+                let fs = system.memory_file_system();
+                fs.write_file_all(
+                    root.join("ty.toml"),
+                    format!(
+                        "[environment]\npython-version = '{version}'\npython-platform = 'linux'\n"
+                    ),
+                )?;
+                fs.write_file_all(
+                    root.join("main.py"),
+                    if available {
+                        "from socket import *\nvalue: int = IP_RECVERR\n"
+                    } else {
+                        "import os, socket, sys\nsocket.IP_RECVERR\nos.lchmod\nsys._jit\nsocket.typo\n"
+                    },
+                )?;
+                let metadata = ProjectMetadata::discover(&root, &system)?;
+                let mut db = if diagnostics_only {
+                    ProjectDatabase::for_diagnostics(metadata, system)?
+                } else {
+                    ProjectDatabase::fallible(metadata, system)?
+                };
+                if frozen {
+                    db.freeze();
+                }
+                let diagnostics = db.check();
+                assert_eq!(diagnostics.len(), if available { 0 } else { 4 });
+                for diagnostic in diagnostics {
+                    assert_eq!(diagnostic.id().as_str(), "missing-attribute");
+                    let hint = diagnostic.sub_diagnostics().iter().any(|note| {
+                        note.headline_message()
+                            .contains("other Python versions or platforms")
+                    });
+                    assert_eq!(hint, !diagnostic.headline_message().contains("typo"));
+                }
+            }
+        }
         Ok(())
     }
 

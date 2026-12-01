@@ -188,6 +188,9 @@ impl<'db> DunderAllNamesCollector<'db> {
     /// Returns [`None`] if the expression type doesn't implement `__bool__` correctly.
     fn evaluate_test_expr(&self, expr: &ast::Expr) -> Option<Truthiness> {
         let db = self.db;
+        if let Some(value) = self.file.folded_stub_test(db, expr) {
+            return Some(value);
+        }
         self.standalone_expression_type(expr)
             .try_bool(db, &self.env)
             .ok()
