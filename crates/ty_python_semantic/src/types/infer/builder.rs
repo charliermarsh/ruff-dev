@@ -4815,6 +4815,17 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
+    /// Read a field's declared type without checking its initializer.
+    pub(super) fn finish_field_annotation(
+        mut self,
+        assignment: &AnnotatedAssignmentDefinitionKind,
+    ) -> DeclaredType<'db> {
+        let declared = self.infer_annotated_assignment_annotation(assignment);
+        // Only inference of the full definition reports diagnostics in the declaring scope.
+        let _ = self.context.finish_uncompacted();
+        declared
+    }
+
     /// Infer an annotated assignment's annotation using the file's deferred-annotation semantics.
     fn infer_annotated_assignment_annotation(
         &mut self,

@@ -57,10 +57,12 @@ use crate::{
         visitor::{TypeCollector, TypeVisitor, walk_type_with_recursion_guard},
     },
 };
+use ty_module_resolver::ImportingFile;
 use ty_python_core::{
     ProgramFile, attribute_scopes,
     definition::{Definition, DefinitionKind, DefinitionState},
     place_table,
+    reachability_constraints::ScopedReachabilityConstraintId,
     scope::ScopeId,
     semantic_index, use_def_map,
 };
@@ -72,6 +74,51 @@ pub struct StaticClassHeader<'db> {
     pub(crate) dataclass_params: Option<DataclassParams<'db>>,
     pub(crate) has_explicit_bases: bool,
     pub(crate) has_explicit_metaclass: bool,
+}
+
+/// Keep the field's syntax dependency local to its declaration. For a simple
+/// nominal annotation, a change to the initializer alone cannot change a read.
+/// The defining scope and constructor still infer and check the complete assignment.
+#[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| None, heap_size=ruff_memory_usage::heap_size)]
+fn direct_field_annotation<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Option<Type<'db>> {
+    let DefinitionKind::AnnotatedAssignment(assignment) = definition.kind(db) else {
+        return None;
+    };
+    let file = definition.program_file(db);
+    let module = parsed_module(db, file.python_file(db)).load(db);
+    let target = &assignment.target(&module).as_name_expr()?.id;
+    let env = ProgramEnvironment::from_file(file);
+    if target == "TYPE_CHECKING"
+        || SpecialFormType::try_from_file_and_name(
+            db,
+            ImportingFile::File(file.file(db), env.resolver_environment(db)),
+            target,
+        )
+        .is_some()
+    {
+        return None;
+    }
+    let declared = if let Some(name) = assignment.annotation(&module).as_name_expr() {
+        if name.id == *target {
+            return None;
+        }
+        crate::types::infer::simple_field_annotation(db, &env, definition, &module, assignment)
+    } else {
+        // A compound annotation can depend on the initializer or contain metadata.
+        // Use its complete declaration, still avoiding inference of unrelated fields.
+        inferred_declaration(db, definition).declared()?
+    };
+    if !declared.qualifiers().is_empty() {
+        return None;
+    }
+
+    let nominal = |ty: Type<'db>| matches!(ty, Type::NominalInstance(instance) if !instance.is_definition_generic(db));
+    let ty = declared.inner_type()?;
+    let simple = match ty {
+        Type::Union(union) => union.elements(db).iter().copied().all(nominal),
+        _ => nominal(ty),
+    };
+    simple.then_some(ty)
 }
 
 /// Representation of a class definition statement in the AST: either a non-generic class, or a
@@ -3297,6 +3344,74 @@ impl<'db> StaticClassLiteral<'db> {
             .into_iter()
             .map(|(_, name, qualifiers, definition)| (name, qualifiers, definition))
             .collect()
+    }
+
+    /// Resolve both sides of an instance read together when the field is an ordinary
+    /// initialized attribute on this class. Its declaration determines both the class
+    /// default's public type and the type assigned by the synthesized constructor.
+    /// Reading the attribute then needs neither the constructor nor its other fields.
+    pub(in crate::types) fn direct_field_read(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        name: &str,
+    ) -> Option<PlaceAndQualifiers<'db>> {
+        let sources = self.member_sources(db);
+        let symbol = sources.table.symbol_id(name)?;
+        if !sources.table.symbol(symbol).is_declared() || self.file(db).is_stub(db) {
+            return None;
+        }
+
+        let use_def = use_def_map(db, sources.scope);
+        let declaration = use_def
+            .end_of_scope_symbol_declarations(symbol)
+            .exactly_one()
+            .ok()?;
+        let definition = declaration.declaration.definition()?;
+        if declaration.reachability_constraint != ScopedReachabilityConstraintId::ALWAYS_TRUE
+            || !matches!(definition.kind(db), DefinitionKind::AnnotatedAssignment(ann) if ann.has_value())
+            || use_def
+                .end_of_scope_symbol_bindings(symbol)
+                .single_unconstrained_binding()
+                != Some(definition)
+            || use_def
+                .end_of_scope_imported_final_candidates(symbol.into())
+                .next()
+                .is_some()
+            || !self
+                .class_namespace(db)
+                .generator
+                .is_some_and(CodeGeneratorKind::treats_fields_as_instance_attributes)
+            || self.has_own_slot_descriptor(db, name)
+            || self.lacks_instance_storage(db, name)
+        {
+            return None;
+        }
+
+        // A dynamic base can supply instance storage that shadows a metaclass member.
+        // Leave that case to the normal lookup, even for a directly declared field.
+        if self.iter_mro(db, None).any(|base| {
+            matches!(
+                base,
+                ClassBase::Any | ClassBase::Dynamic(_) | ClassBase::Divergent(_)
+            )
+        }) {
+            return None;
+        }
+
+        // Enum metaclasses unwrap `nonmember(value)`, so the class attribute
+        // can have a different type from the field declaration.
+        if is_enum_class_by_inheritance(db, env, self) {
+            return None;
+        }
+
+        let ty = direct_field_annotation(db, definition)?;
+        if ty.is_instance_of(db, KnownClass::KwOnly)
+            || !ty.class_member(db, env, "__get__").place.is_undefined()
+        {
+            return None;
+        }
+        Some(Place::declared(ty).with_definition(definition).into())
     }
 
     /// Look up an instance attribute (available in `__dict__`) of the given name.

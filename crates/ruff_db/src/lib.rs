@@ -111,12 +111,15 @@ pub fn max_parallelism() -> NonZeroUsize {
     })
 }
 
-// Use a reasonably large stack size to avoid running into stack overflows too easily. The
-// size was chosen in such a way as to still be able to handle large expressions involving
-// binary operators (x + x + … + x) both during the AST walk in semantic index building as
-// well as during type checking. Using this stack size, we can handle handle expressions
-// that are several times larger than the corresponding limits in existing type checkers.
-pub const STACK_SIZE: usize = 16 * 1024 * 1024;
+/// Space to keep available for a single large expression, such as a long
+/// chain of binary operations, when entering a type inference query.
+pub const STACK_RESERVE: usize = 16 * 1024 * 1024;
+
+/// Stack size for ty's command-line and language server workers.
+///
+/// Leave room for nested queries before we need to grow the stack. Starting
+/// with just the reserve would make the first query switch stacks immediately.
+pub const STACK_SIZE: usize = 2 * STACK_RESERVE;
 
 /// Trait for types that can provide Rust documentation.
 ///

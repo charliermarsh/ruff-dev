@@ -279,8 +279,34 @@ pub(crate) fn infer_definition_types<'db>(
     .entered();
 
     let env = ProgramEnvironment::from_file(program_file);
-    TypeInferenceBuilder::for_definition(db, &env, definition, &module)
-        .finish_definition(definition)
+    with_inference_stack(|| {
+        TypeInferenceBuilder::for_definition(db, &env, definition, &module)
+            .finish_definition(definition)
+    })
+}
+
+/// A field read can leave its initializer and the other fields of its class unevaluated.
+/// A later query can therefore reach an entire chain of definitions on a single stack.
+/// Even the last definition may contain an expression that needs the usual worker
+/// stack all by itself, for example a long chain of binary operations.
+///
+/// Keep enough space for that operation even when a language server request
+/// starts inference outside a file check.
+pub(super) fn with_inference_stack<T>(infer: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(ruff_db::STACK_RESERVE, ruff_db::STACK_SIZE, infer)
+}
+
+pub(super) fn simple_field_annotation<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    definition: Definition<'db>,
+    module: &ruff_db::parsed::ParsedModuleRef,
+    assignment: &ty_python_core::definition::AnnotatedAssignmentDefinitionKind,
+) -> DeclaredType<'db> {
+    with_inference_stack(|| {
+        TypeInferenceBuilder::for_definition(db, env, definition, module)
+            .finish_field_annotation(assignment)
+    })
 }
 
 /// Returns `true` if the definition refers to a dictionary-key binding that should be discarded.
@@ -559,16 +585,18 @@ pub(crate) fn infer_scope_types_impl<'db>(
 
     let env = ProgramEnvironment::from_file(program_file);
 
-    TypeInferenceBuilder::new(
-        db,
-        &env,
-        InferenceRegion::Scope(scope, tcx),
-        python_file.file(db),
-        program_file,
-        index,
-        &module,
-    )
-    .finish_scope()
+    with_inference_stack(|| {
+        TypeInferenceBuilder::new(
+            db,
+            &env,
+            InferenceRegion::Scope(scope, tcx),
+            python_file.file(db),
+            program_file,
+            index,
+            &module,
+        )
+        .finish_scope()
+    })
 }
 
 /// Infer all types for an [`Expression`] (including sub-expressions).
@@ -667,16 +695,18 @@ pub(super) fn infer_expression_types_impl<'db>(
 
     let env = ProgramEnvironment::from_file(program_file);
 
-    TypeInferenceBuilder::new(
-        db,
-        &env,
-        InferenceRegion::Expression(expression, tcx),
-        python_file.file(db),
-        program_file,
-        index,
-        &module,
-    )
-    .finish_expression()
+    with_inference_stack(|| {
+        TypeInferenceBuilder::new(
+            db,
+            &env,
+            InferenceRegion::Expression(expression, tcx),
+            python_file.file(db),
+            program_file,
+            index,
+            &module,
+        )
+        .finish_expression()
+    })
 }
 
 fn expression_cycle_initial<'db>(
