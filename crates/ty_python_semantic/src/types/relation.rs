@@ -1864,6 +1864,8 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
             })
     }
 
+    // Limit stack use on recursive comparisons that do not need this fold.
+    #[inline(never)]
     fn check_target_union(
         &self,
         db: &'db dyn Db,
@@ -2142,6 +2144,9 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         result
     }
 
+    // Folding the constraints of an intersection needs a work list. Keep
+    // it off the recursive stack when comparing other types.
+    #[inline(never)]
     fn check_target_intersection(
         &self,
         db: &'db dyn Db,
@@ -2258,6 +2263,8 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
         }))
     }
 
+    // Limit stack use on recursive comparisons that do not need this fold.
+    #[inline(never)]
     fn check_source_intersection(
         &self,
         db: &'db dyn Db,

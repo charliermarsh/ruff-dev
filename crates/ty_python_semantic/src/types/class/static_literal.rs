@@ -3864,6 +3864,18 @@ impl<'db> StaticClassLiteral<'db> {
             return protocol.interface(db).variance_of(db, &env, typevar);
         }
 
+        self.ordinary_variance_equation(db, &env, typevar)
+    }
+
+    // Traversing recursive protocol and TypedDict members above doesn't need
+    // the space for collecting an ordinary class's bases and attributes.
+    #[inline(never)]
+    fn ordinary_variance_equation(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        typevar: BoundTypeVarIdentity<'db>,
+    ) -> VarianceTerm<'db> {
         let class_body_scope = self.body_scope(db);
         let program_file = class_body_scope.program_file(db);
         let python_version = env.python_version(db);
@@ -3873,7 +3885,7 @@ impl<'db> StaticClassLiteral<'db> {
         let explicit_bases_variances = self
             .explicit_bases(db)
             .iter()
-            .map(|class| class.variance_of(db, &env, typevar));
+            .map(|class| class.variance_of(db, env, typevar));
 
         let default_attribute_variance = {
             let is_namedtuple = CodeGeneratorKind::NamedTuple.matches(db, self.into());
@@ -3885,7 +3897,7 @@ impl<'db> StaticClassLiteral<'db> {
             // methods, so we just look them up normally and don't hardcode this knowledge here.
             let is_frozen_prior_to_313 = python_version <= PythonVersion::PY312
                 && CodeGeneratorKind::from_static_class(db, self)
-                    .is_some_and(|kind| kind.is_frozen(db, &env, self));
+                    .is_some_and(|kind| kind.is_frozen(db, env, self));
 
             if is_namedtuple || is_frozen_prior_to_313 {
                 TypeVarVariance::Covariant
@@ -3935,10 +3947,10 @@ impl<'db> StaticClassLiteral<'db> {
             })
             .dedup();
 
-        let receiver = self.variance_receiver(db, &env);
+        let receiver = self.variance_receiver(db, env);
         let attribute_variances = attribute_names
             .map(|name| {
-                let place_and_quals = self.own_instance_member(db, &env, &name).inner;
+                let place_and_quals = self.own_instance_member(db, env, &name).inner;
                 (name, place_and_quals, false)
             })
             .chain(attribute_places_and_qualifiers)
@@ -3969,15 +3981,15 @@ impl<'db> StaticClassLiteral<'db> {
                         default_attribute_variance
                     };
                     if !is_class_member {
-                        return ty.with_polarity(variance).variance_of(db, &env, typevar);
+                        return ty.with_polarity(variance).variance_of(db, env, typevar);
                     }
 
                     if let Type::PropertyInstance(property) = ty {
                         // A property subclass can also expose mutable state on the descriptor
                         // itself, independently of its getter and setter.
                         let instance_variance = property
-                            .instance_fallback(db, &env)
-                            .variance_of(db, &env, typevar);
+                            .instance_fallback(db, env)
+                            .variance_of(db, env, typevar);
                         let accessor_variances = [
                             property.getter(db),
                             property.setter(db),
@@ -3986,16 +3998,16 @@ impl<'db> StaticClassLiteral<'db> {
                         .into_iter()
                         .flatten()
                         .map(|accessor| {
-                            MemberVariance::accessor(db, &env, accessor, receiver)
-                                .variance_of(db, &env, typevar)
+                            MemberVariance::accessor(db, env, accessor, receiver)
+                                .variance_of(db, env, typevar)
                         });
                         return VarianceTerm::join(
                             db,
                             std::iter::once(instance_variance).chain(accessor_variances),
                         );
                     }
-                    let member = MemberVariance::of(db, &env, ty, receiver);
-                    let exposed_variance = member.variance_of(db, &env, typevar);
+                    let member = MemberVariance::of(db, env, ty, receiver);
+                    let exposed_variance = member.variance_of(db, env, typevar);
                     match member.write_domain {
                         DescriptorSetterDomain::Known(_) => exposed_variance,
                         // Keep the ordinary attribute contribution when a descriptor's write
@@ -4004,7 +4016,7 @@ impl<'db> StaticClassLiteral<'db> {
                             db,
                             [
                                 exposed_variance,
-                                ty.with_polarity(variance).variance_of(db, &env, typevar),
+                                ty.with_polarity(variance).variance_of(db, env, typevar),
                             ],
                         ),
                         DescriptorSetterDomain::Missing => {

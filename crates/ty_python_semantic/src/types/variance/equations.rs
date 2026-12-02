@@ -178,10 +178,16 @@ impl<'db> VarianceVariable<'db> {
     /// a different variance. References without a declaration are evaluated from their equations.
     #[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _| TypeVarVariance::Bivariant, heap_size=ruff_memory_usage::heap_size)]
     fn effective_variance(self, db: &'db dyn Db) -> TypeVarVariance {
+        self.term_for_evaluation(db).evaluate(db)
+    }
+
+    // Keep the origin and equation lookups off the recursive evaluation stack.
+    #[inline(never)]
+    fn term_for_evaluation(self, db: &'db dyn Db) -> VarianceTerm<'db> {
         if let VarianceOrigin::ProtocolParameter(_, declared) = self.origin(db) {
-            declared
+            VarianceTerm::Constant(declared)
         } else {
-            self.equation(db).evaluate(db)
+            self.equation(db)
         }
     }
 

@@ -1,6 +1,6 @@
+use crate::types::infer::FrozenExpressions;
 use rustc_hash::FxHashMap;
 use ty_python_core::ExpressionNodeKey;
-use ty_python_core::frozen::FrozenMap;
 
 use crate::types::Type;
 
@@ -105,14 +105,18 @@ impl<'db> ExpressionMap<'db> {
 
     /// Merge entries with unique keys in ascending order, appending them directly
     /// when they follow all existing keys in the sorted vector.
-    pub(super) fn extend_sorted(&mut self, entries: &[(ExpressionNodeKey, Type<'db>)]) {
-        let Some(&(first, _)) = entries.first() else {
+    pub(super) fn extend_sorted(&mut self, entries: &FrozenExpressions<'db>) {
+        let mut iter = entries.iter();
+        let Some((first, value)) = iter.next() else {
             return;
         };
         if self.spill.is_none() && self.sorted.last().is_none_or(|&(last, _)| last < first) {
-            self.sorted.extend_from_slice(entries);
+            self.sorted.reserve(1 + iter.len());
+            self.sorted.push((first, value));
+            self.sorted.extend(iter);
         } else {
-            self.extend(entries.iter().copied());
+            self.insert(first, value);
+            self.extend(iter);
         }
     }
 
@@ -127,8 +131,8 @@ impl<'db> ExpressionMap<'db> {
         }
     }
 
-    pub(super) fn freeze(self) -> FrozenMap<ExpressionNodeKey, Type<'db>> {
-        FrozenMap::from_sorted(self.into_sorted())
+    pub(super) fn freeze(self) -> FrozenExpressions<'db> {
+        FrozenExpressions::from_sorted(self.into_sorted())
     }
 }
 
@@ -139,12 +143,11 @@ mod tests {
     use ruff_db::system::DbWithWritableSystem as _;
     use ruff_python_ast as ast;
     use ruff_text_size::TextRange;
-    use ty_python_core::frozen::FrozenValueMap;
     use ty_python_core::{
         ExpressionNodeKey, ProgramFile, Truthiness, global_scope, semantic_index,
     };
 
-    use super::ExpressionMap;
+    use super::{ExpressionMap, FrozenExpressions};
     use crate::db::tests::setup_db;
     use crate::types::infer::{InferenceRegion, TypeInferenceBuilder};
     use crate::types::{Type, TypeContext};
@@ -165,7 +168,7 @@ mod tests {
             assert_eq!(map.get(key(index)), Some(&Type::unknown()));
         }
         assert!(map.spill.is_none());
-        assert!(map.freeze().iter().map(|(k, _)| *k).eq((0..9).map(key)));
+        assert!(map.freeze().iter().map(|(k, _)| k).eq((0..9).map(key)));
     }
 
     #[test]
@@ -177,23 +180,31 @@ mod tests {
         assert_eq!(map.get(key(100)), Some(&Type::unknown()));
         assert_eq!(map.iter().count(), 128);
         let frozen = map.freeze();
-        assert!(frozen.iter().map(|(k, _)| *k).eq((0..128).map(key)));
-        assert_eq!(frozen.get(&key(100)), Some(&Type::unknown()));
+        assert!(frozen.iter().map(|(k, _)| k).eq((0..128).map(key)));
+        assert_eq!(frozen.get(key(100)), Some(Type::unknown()));
     }
 
     #[test]
-    fn scope_value_indices_are_independent_of_insertion_order() {
-        let entries = (0..128).map(|i| (key(i), Type::int_literal(i64::from(i % 3))));
+    fn frozen_expressions_are_independent_of_insertion_order() {
+        let entries = (0..128).map(|i| {
+            // Distinct spilled values make the order of the overflow table observable.
+            let value = match i {
+                5 => -1,
+                109 => i64::MAX,
+                _ => i64::from(i % 3),
+            };
+            (key(i), Type::int_literal(value))
+        });
         let mut sorted = ExpressionMap::default();
         sorted.extend(entries.clone());
         let mut reversed = ExpressionMap::default();
-        reversed.extend(entries.rev());
+        reversed.extend(entries.clone().rev());
+        assert!(sorted.spill.is_none());
         assert!(reversed.spill.is_some());
 
-        assert_eq!(
-            FrozenValueMap::from_sorted(sorted.into_sorted()),
-            FrozenValueMap::from_sorted(reversed.into_sorted())
-        );
+        let frozen = sorted.freeze();
+        assert_eq!(frozen, reversed.freeze());
+        assert!(frozen.iter().eq(entries));
     }
 
     #[test]
@@ -216,23 +227,37 @@ mod tests {
             &module,
         );
 
-        builder.extend_sorted(&[]);
-        builder.extend_sorted(&[(key(0), Type::Never)]);
-        builder.extend_sorted(&[(key(2), Type::Never), (key(3), Type::Never)]);
-        builder.extend_sorted(&[(key(1), Type::Never), (key(2), Type::unknown())]);
+        builder.extend_sorted(&FrozenExpressions::from_sorted(vec![]));
+        builder.extend_sorted(&FrozenExpressions::from_sorted(vec![(key(0), Type::Never)]));
+        builder.extend_sorted(&FrozenExpressions::from_sorted(vec![
+            (key(2), Type::Never),
+            (key(3), Type::Never),
+        ]));
+        builder.extend_sorted(&FrozenExpressions::from_sorted(vec![
+            (key(1), Type::Never),
+            (key(2), Type::unknown()),
+        ]));
         builder
             .comparison_truthiness
             .insert(key(2), Truthiness::AlwaysTrue);
         builder
             .comparison_truthiness
             .insert(key(3), Truthiness::AlwaysFalse);
-        builder.extend_sorted(&[(key(3), Type::unknown())]);
+        builder.extend_sorted(&FrozenExpressions::from_sorted(vec![(
+            key(3),
+            Type::unknown(),
+        )]));
 
         let _ = builder.context.finish();
         assert!(builder.comparison_truthiness.contains_key(&key(2)));
         assert!(!builder.comparison_truthiness.contains_key(&key(3)));
         assert_eq!(
-            builder.expressions.freeze().iter().as_slice(),
+            builder
+                .expressions
+                .freeze()
+                .iter()
+                .collect::<Vec<_>>()
+                .as_slice(),
             &[
                 (key(0), Type::Never),
                 (key(1), Type::Never),

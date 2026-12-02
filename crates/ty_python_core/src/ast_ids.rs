@@ -14,7 +14,7 @@ use crate::scope::FileScopeId;
 use crate::semantic_index;
 use crate::symbol::ScopedSymbolId;
 
-pub use node_key::ExpressionNodeKey;
+pub use node_key::{CompactExpressionEntry, ExpressionNodeKey};
 
 #[newtype_index]
 struct NodeDefinitionId;
@@ -429,6 +429,36 @@ pub(crate) mod node_key {
         salsa::SalsaValue,
     )]
     pub struct ExpressionNodeKey(NodeKey);
+
+    /// A 14-bit expression key paired with a 26-bit value.
+    ///
+    /// Keep the bytes private so that keys can only be recovered from valid
+    /// expression nodes. Files with larger indices and sub-ASTs need full keys.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, get_size2::GetSize, salsa::SalsaValue)]
+    pub struct CompactExpressionEntry([u8; 5]);
+
+    impl CompactExpressionEntry {
+        pub fn new(key: ExpressionNodeKey, value: u32) -> Option<Self> {
+            let key = key.index().as_u32()?;
+            if key >= (1 << 14) || value >= (1 << 26) {
+                return None;
+            }
+            let bits = (u64::from(key) << 26) | u64::from(value);
+            let [byte0, byte1, byte2, byte3, byte4, ..] = bits.to_le_bytes();
+            Some(Self([byte0, byte1, byte2, byte3, byte4]))
+        }
+
+        pub fn key(self) -> ExpressionNodeKey {
+            let [_, _, _, d, e] = self.0;
+            let index = u32::from(u16::from_le_bytes([d, e]) >> 2);
+            ExpressionNodeKey(NodeKey::from_index(index.into()))
+        }
+
+        pub fn value(self) -> u32 {
+            let [a, b, c, d, _] = self.0;
+            u32::from_le_bytes([a, b, c, d]) & ((1 << 26) - 1)
+        }
+    }
 
     impl ExpressionNodeKey {
         pub(super) fn index(self) -> ast::NodeIndex {

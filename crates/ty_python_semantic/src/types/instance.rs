@@ -260,6 +260,21 @@ fn excludes_ancestor<'db>(
 }
 
 impl<'db> NominalInstanceType<'db> {
+    pub(super) fn plain_class(self) -> Option<ClassType<'db>> {
+        match self.0 {
+            NominalInstanceInner::NonTuple(NominalInstanceClass::Plain(class)) => Some(class),
+            _ => None,
+        }
+    }
+
+    /// Reconstruct a previously stored plain instance without a database lookup.
+    /// Only use this with a class returned by `plain_class`.
+    pub(super) fn restore_plain_class(class: ClassType<'db>) -> Self {
+        Self(NominalInstanceInner::NonTuple(NominalInstanceClass::Plain(
+            class,
+        )))
+    }
+
     fn from_class(db: &'db dyn Db, class: ClassType<'db>, flags: ClassInstanceFlags) -> Self {
         Self(NominalInstanceInner::NonTuple(
             NominalInstanceClass::from_class(db, class, flags),
@@ -332,8 +347,15 @@ impl<'db> NominalInstanceType<'db> {
         }
     }
 
+    pub(super) const fn exact_tuple(self) -> Option<TupleType<'db>> {
+        match self.0 {
+            NominalInstanceInner::ExactTuple(tuple) => Some(tuple),
+            _ => None,
+        }
+    }
+
     pub(super) const fn is_exact_tuple(self) -> bool {
-        matches!(self.0, NominalInstanceInner::ExactTuple(_))
+        self.exact_tuple().is_some()
     }
 
     pub(super) const fn is_sys_version_info(self) -> bool {

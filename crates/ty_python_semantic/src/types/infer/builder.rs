@@ -30,7 +30,7 @@ use ty_python_core::statement::StatementInner;
 use super::{
     CollectionUseConstraints, DeferredAndUndecorated, DefinitionInference,
     DefinitionInferenceExtra, DefinitionTypes, ExpressionInference, ExpressionInferenceExtra,
-    FrozenMap, FrozenSet, FrozenValueMap, FunctionDecoratorInference, InferenceRegion,
+    FrozenExpressions, FrozenMap, FrozenSet, FunctionDecoratorInference, InferenceRegion,
     OtherDefinitionInferenceExtra, ScopeInference, ScopeInferenceExtra, infer_deferred_types,
     infer_definition_types, infer_expression_types, infer_unpack_types,
 };
@@ -779,7 +779,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         #[cfg(debug_assertions)]
         assert_eq!(self.scope, inference.scope);
 
-        self.extend_sorted(inference.expressions.iter().as_slice());
+        self.extend_sorted(&inference.expressions);
         self.declarations.extend(inference.declarations(definition));
 
         if self.region.collects_bindings() {
@@ -868,7 +868,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         #[cfg(debug_assertions)]
         assert_eq!(self.scope, inference.scope);
 
-        self.extend_sorted(inference.expressions.iter().as_slice());
+        self.extend_sorted(&inference.expressions);
         self.declarations.extend(inference.declarations());
 
         if self.region.collects_bindings() {
@@ -919,11 +919,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// Merge a frozen region's entries, which have unique keys in ascending order.
     ///
     /// Append a disjoint range directly when no truthiness overrides need clearing.
-    fn extend_sorted(&mut self, entries: &[(ExpressionNodeKey, Type<'db>)]) {
+    fn extend_sorted(&mut self, entries: &FrozenExpressions<'db>) {
         if self.comparison_truthiness.is_empty() {
             self.expressions.extend_sorted(entries);
         } else {
-            self.extend_expression_types(entries.iter().copied());
+            self.extend_expression_types(entries.iter());
         }
     }
 
@@ -945,7 +945,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     /// Merges expression results without claiming bindings owned by their enclosing statement.
     fn extend_expression_without_bindings(&mut self, inference: &ExpressionInference<'db>) {
-        self.extend_sorted(inference.expressions.iter().as_slice());
+        self.extend_sorted(&inference.expressions);
 
         if let Some(extra) = &inference.extra {
             self.legacy_aliases
@@ -12728,6 +12728,9 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     }
 
     /// Consume the results already collected by this builder without inferring its region.
+    /// Keep the temporary storage for freezing these maps off the stack
+    /// during recursive expression inference.
+    #[inline(never)]
     fn into_expression_inference(self) -> ExpressionInference<'db> {
         let region = self.region;
         self.into_expression_cache_entry()
@@ -12802,7 +12805,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
 
     pub(super) fn finish_statement(mut self) -> StatementInferenceInner<'db> {
         self.infer_region();
+        self.finish_inferred_statement()
+    }
 
+    // Freeze the collected maps only after recursive inference returns.
+    #[inline(never)]
+    fn finish_inferred_statement(self) -> StatementInferenceInner<'db> {
         let Self {
             legacy_aliases,
             context,
@@ -12968,7 +12976,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         FunctionDecoratorInference {
             legacy_aliases: legacy_aliases.into_iter().collect(),
             deferred_name_loads: FrozenSet::from(deferred_name_loads),
-            expression_types: expressions.freeze(),
+            expression_types: FrozenMap::from_sorted(expressions.into_sorted()),
             bindings: bindings.into_boxed_slice(),
             called_functions: called_functions
                 .into_iter()
@@ -12980,11 +12988,27 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         }
     }
 
-    pub(super) fn finish_definition(
-        mut self,
+    /// A definition can depend on a long chain of other definitions, for
+    /// example via imports or deferred annotations. Keep only a pointer to
+    /// each builder on the recursive stack while inferring its expressions.
+    pub(super) fn infer_definition_region(
         definition: Definition<'db>,
+        build: impl FnOnce() -> Self,
     ) -> DefinitionInference<'db> {
-        self.infer_region();
+        let mut builder = Self::allocate_definition_builder(build);
+        builder.infer_region();
+        builder.freeze_definition(definition)
+    }
+
+    // Constructing and consuming the builder can both require stack space
+    // for its full value. Neither needs to be live during recursive calls.
+    #[inline(never)]
+    fn allocate_definition_builder(build: impl FnOnce() -> Self) -> Box<Self> {
+        Box::new(build())
+    }
+
+    #[inline(never)]
+    fn freeze_definition(self: Box<Self>, definition: Definition<'db>) -> DefinitionInference<'db> {
         self.finish_inferred_definition(definition)
     }
 
@@ -13261,7 +13285,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         });
 
         ScopeInference {
-            expressions: FrozenValueMap::from_sorted(expressions.into_sorted()),
+            expressions: expressions.freeze(),
             extra,
         }
     }
@@ -13402,7 +13426,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             "speculative `TypeInferenceBuilder` should only be used for expression inference"
         );
 
-        self.extend_expression_types(expressions.freeze().iter().copied());
+        self.extend_expression_types(expressions.into_sorted());
         self.comparison_truthiness.extend(comparison_truthiness);
         self.context.extend(&context);
         self.extend_cycle_recovery(cycle_recovery);
