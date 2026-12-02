@@ -96,6 +96,55 @@ fn assert_revealed_type(db: &TestDb, filename: &str, expected: &str) {
 }
 
 #[test]
+fn method_variance_tracks_recursive_union_fields_and_callback_parameters() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    let source = r#"
+        from typing import Callable, Generic, TypedDict, TypeVar
+
+        from records import Node
+
+        T_co = TypeVar("T_co", covariant=True)
+        U_co = TypeVar("U_co", covariant=True)
+
+        class A(TypedDict): a: int
+        class B(TypedDict): b: int
+        class C(TypedDict): c: int
+        class D(TypedDict): d: int
+        class E(TypedDict): e: int
+        class F(TypedDict): f: int
+
+        class Reader(Generic[T_co, U_co]):
+            def read(self) -> Node | A | B | C | D | E | F | Callable[[int], Node]: ...
+    "#;
+    let path = "src/main.pyi";
+    db.write_dedented(path, source)?;
+    for field in ["list[Node]", "list[Node] | None"] {
+        db.write_file(
+            "src/records.pyi",
+            format!("from typing import TypedDict\nclass Node(TypedDict):\n    next: {field}\n"),
+        )?;
+        assert_file_diagnostics(&db, path, &[]);
+        let events = db.take_salsa_events();
+        assert!(find_will_execute_event_by_name(&db, "class_based_items", None, &events).is_some());
+    }
+
+    for name in ["T_co", "U_co"] {
+        let edited = source.replace("[[int]", &format!("[[{name}]"));
+        db.write_dedented(path, &edited)?;
+        assert_file_diagnostics(
+            &db,
+            path,
+            &[&format!(
+                "Variance of type variable `{name}` is incompatible with method `read`"
+            )],
+        );
+    }
+    db.write_dedented(path, source)?;
+    assert_file_diagnostics(&db, path, &[]);
+    Ok(())
+}
+
+#[test]
 fn final_without_value_tracks_imported_qualifier() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_file("src/qual.py", "from builtins import int as Q")?;

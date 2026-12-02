@@ -16,7 +16,7 @@ use crate::{
         member::class_member,
         signatures::ReturnCallableTypeVarScope,
         typevar::TypeVarInstance,
-        variance::{MemberVariance, VarianceInferable},
+        variance::{MemberVariance, VarianceInferable, VarianceTerm},
         visitor::find_over_type,
     },
 };
@@ -111,6 +111,7 @@ pub(super) fn check_class_method_typevar_variance<'db>(
     let env = context.program_environment();
     let instance = class.variance_receiver(db, env);
     let mut reported = FxHashSet::default();
+    let mut closed = Vec::new();
     for member in all_end_of_scope_members(db, class.body_scope(db))
         .unique_by(|member| member.member.name.clone())
     {
@@ -138,6 +139,7 @@ pub(super) fn check_class_method_typevar_variance<'db>(
                         function,
                         MemberVariance::accessor(db, env, accessor, instance),
                         &mut reported,
+                        &mut closed,
                     );
                 }
             }
@@ -153,6 +155,7 @@ pub(super) fn check_class_method_typevar_variance<'db>(
                 function,
                 MemberVariance::of(db, env, ty, instance),
                 &mut reported,
+                &mut closed,
             );
         }
     }
@@ -188,7 +191,10 @@ fn check_method_typevar_variance<'db>(
     function: FunctionType<'db>,
     member: MemberVariance<'db>,
     reported: &mut FxHashSet<(Definition<'db>, BoundTypeVarIdentity<'db>)>,
+    closed: &mut Vec<VarianceTerm<'db>>,
 ) {
+    const MAX_DEFERRED_TERMS: usize = 4096;
+
     let db = context.db();
     let env = context.program_environment();
     let last_definition = function.literal(db).last_definition;
@@ -206,16 +212,32 @@ fn check_method_typevar_variance<'db>(
     }
     .filter(|signature| signature.definition() == Some(function.definition(db)));
 
-    for typevar in generic_context.variables(db) {
+    // Each method can defer one term per class type parameter. Fall back before
+    // a wide class would grow the queue beyond the limit.
+    let variables = generic_context.variables(db);
+    let independent = closed.len() + variables.len() <= MAX_DEFERRED_TERMS
+        && signature.is_some_and(|signature| member.has_closed_signature(db, env, signature));
+    if !independent {
+        // A later signature can reach a shared suffix through a much deeper chain.
+        // Restore its memoized results before falling back to recursive evaluation.
+        for term in closed.drain(..) {
+            term.evaluate(db);
+        }
+    }
+
+    for typevar in variables {
         let Some(declared_variance) = typevar.typevar(db).explicit_variance(db) else {
             continue;
         };
         if declared_variance == TypeVarVariance::Invariant {
             continue;
         }
-        let required_variance = member
-            .variance_of(db, env, typevar.identity(db))
-            .evaluate(db);
+        let term = member.variance_of(db, env, typevar.identity(db));
+        if independent {
+            closed.push(term);
+            continue;
+        }
+        let required_variance = term.evaluate(db);
         if declared_variance.join(required_variance) == declared_variance
             || !reported.insert((function.definition(db), typevar.identity(db)))
         {
