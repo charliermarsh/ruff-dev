@@ -1,11 +1,13 @@
 use crate::{
     Db, ProgramEnvironment,
     types::{
-        BindingContext, BoundTypeVarIdentity, BoundTypeVarInstance, SelfTypeVarOrigin,
-        StaticClassLiteral, Type,
+        BindingContext, BoundTypeVarIdentity, BoundTypeVarInstance, ClassLiteral, ClassType,
+        SelfTypeVarOrigin, Signature, StaticClassLiteral, Type, TypedDictType, UnionType,
         attribute_write::{DescriptorSetterDomain, descriptor_setter_domain},
+        tuple::Tuple,
     },
 };
+use rustc_hash::FxHashSet;
 
 mod equations;
 
@@ -81,6 +83,165 @@ impl<'db> MemberVariance<'db> {
             .unwrap_or_else(|error| Some(error.fallback()))
             .map_or(ty, |result| result.return_type)
     }
+
+    /// A closed return annotation imposes no variance requirement. Only look for
+    /// a proof if all the inputs are themselves independent of the class binders.
+    pub(super) fn has_closed_signature(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        signature: &Signature<'db>,
+    ) -> bool {
+        let Type::Union(union) = signature.return_ty else {
+            return false;
+        };
+        // Only wide unions of records are likely to amortize the traversal.
+        if union.elements(db).len() < 8
+            || !matches!(union.elements(db).first(), Some(Type::TypedDict(_)))
+            || matches!(self.write_domain, DescriptorSetterDomain::Known(_))
+            || signature.parameters().as_paramspec_with_prefix().is_some()
+        {
+            return false;
+        }
+        match self.read_ty {
+            Type::BoundMethod(method)
+                if !matches!(
+                    method.func(db),
+                    Type::FunctionLiteral(_) | Type::Callable(_)
+                ) =>
+            {
+                return false;
+            }
+            Type::BoundMethod(_) | Type::Callable(_) => {}
+            _ => return false,
+        }
+        for parameter in signature.parameters() {
+            let ty = parameter.annotated_type();
+            match ty {
+                Type::Dynamic(_) | Type::Never | Type::LiteralValue(_) => {}
+                Type::SubclassOf(subclass) if matches!(Type::from(subclass), Type::Dynamic(_)) => {}
+                Type::NominalInstance(instance)
+                    if let ClassType::NonGeneric(ClassLiteral::Static(class)) =
+                        instance.class(db, env)
+                        && !class.is_typed_dict(db)
+                        && class.generic_context(db).is_none() => {}
+                _ => return false,
+            }
+        }
+        closed_schema(db, env, union).is_some()
+    }
+}
+
+/// Recursive schemas can contain a union of records whose fields refer to the same
+/// union. If none of the reachable annotations can contribute a type variable,
+/// every equation has the all-bivariant solution. Prove this once per signature
+/// using the same tracked dependencies as the caller, for all class parameters.
+///
+/// Only follow the type forms whose variance inputs are known here. In particular,
+/// a non-generic `TypedDict` can capture a variable from its enclosing scope, so we
+/// have to check its fields, including explicit extra items.
+fn closed_schema<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    union: UnionType<'db>,
+) -> Option<()> {
+    // Charge every edge, even if its target is already visited. Otherwise many
+    // distinct unions containing the same wide record can cause quadratic work.
+    let mut remaining = 4096_usize;
+    let mut pending = vec![Type::Union(union)];
+    let mut visited = FxHashSet::default();
+    while let Some(ty) = pending.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        // Bound speculative work when an unsupported annotation occurs late.
+        if visited.len() > 512 {
+            return None;
+        }
+        let start = pending.len();
+        let budget = remaining;
+        let mut enqueue = |ty| {
+            remaining = remaining.checked_sub(1)?;
+            pending.push(ty);
+            Some(())
+        };
+        match ty {
+            Type::Dynamic(_) | Type::Never | Type::LiteralValue(_) | Type::Divergent(_) => {}
+            Type::Union(union) => union
+                .elements(db)
+                .iter()
+                .copied()
+                .try_for_each(&mut enqueue)?,
+            Type::SubclassOf(inner) => enqueue(inner.into())?,
+            Type::NominalInstance(instance) => enqueue(instance.class(db, env).into())?,
+            Type::ProtocolInstance(protocol) => {
+                let class = protocol.class_origin(db)?;
+                enqueue((*class).into())?;
+            }
+            Type::GenericAlias(alias) => {
+                // A type argument with no occurrences contributes nothing regardless
+                // of the corresponding formal parameter's variance.
+                if alias.origin(db).program_file(db).program(db) != env.program(db) {
+                    return None;
+                }
+                let specialization = alias.specialization(db);
+                match specialization.tuple(db) {
+                    Some(Tuple::Fixed(tuple)) => {
+                        tuple.iter_all_elements().try_for_each(&mut enqueue)?;
+                    }
+                    Some(Tuple::Variable(tuple)) => {
+                        tuple.iter_prefix_elements().try_for_each(&mut enqueue)?;
+                        enqueue(tuple.variable().tuple_class_type())?;
+                        tuple.iter_suffix_elements().try_for_each(&mut enqueue)?;
+                    }
+                    None => specialization
+                        .types(db)
+                        .iter()
+                        .copied()
+                        .try_for_each(&mut enqueue)?,
+                }
+            }
+            Type::Callable(callable) => {
+                for signature in callable.signatures(db) {
+                    if signature.parameters().as_paramspec_with_prefix().is_some() {
+                        return None;
+                    }
+                    for parameter in signature.parameters() {
+                        enqueue(parameter.annotated_type())?;
+                    }
+                    enqueue(signature.return_ty)?;
+                }
+            }
+            Type::TypedDict(TypedDictType::Class(ClassType::NonGeneric(ClassLiteral::Static(
+                class,
+            ))))
+            | Type::ClassLiteral(ClassLiteral::Static(class)) => {
+                if class.generic_context(db).is_some()
+                    || class.program_file(db).program(db) != env.program(db)
+                {
+                    return None;
+                }
+                if class.is_typed_dict(db) {
+                    let schema = TypedDictType::new(ClassType::NonGeneric(class.into()));
+                    let fields = schema.items(db);
+                    if fields.len() > budget {
+                        return None;
+                    }
+                    for field in fields.values() {
+                        enqueue(field.declared_ty)?;
+                    }
+                    if let Some(extra) = schema.explicit_extra_items(db) {
+                        enqueue(extra.declared_ty)?;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        // Visit siblings in declaration order. In particular, stop on an
+        // unsupported input before trying to resolve the rest of a schema.
+        pending[start..].reverse();
+    }
+    Some(())
 }
 
 impl<'db> VarianceInferable<'db> for MemberVariance<'db> {
