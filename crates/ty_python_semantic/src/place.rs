@@ -1,9 +1,10 @@
 pub(crate) mod definitions;
 
 use crate::{Program, ProgramEnvironment};
-use itertools::Either;
+use itertools::{Either, Itertools};
 use ruff_index::IndexSlice;
 use ruff_python_ast::PythonVersion;
+use ruff_python_ast::name::Name;
 use rustc_hash::FxHashMap;
 use ty_module_resolver::{
     KnownModule, Module, ModuleName, file_to_module, resolve_module_confident,
@@ -550,6 +551,47 @@ pub(crate) fn module_may_define_getattr<'db>(
     place_table(db, global_scope(db, file))
         .symbol_id("__getattr__")
         .is_some()
+}
+
+/// Returns the type of an exported symbol when the only other possible type is
+/// `Never`. Callers that distinguish those types must use [`imported_symbol`].
+///
+/// If the sole declaration and binding share a guard, either the declaration
+/// supplies the public type, or lookup discards it and finds an unreachable
+/// binding. With no unbound alternative, even that binding is always defined
+/// (see [`place_from_bindings_impl`]), so no module fallback can apply.
+#[salsa::tracked(
+    returns(copy),
+    cycle_initial = |_, _, _, _, _| None,
+    heap_size = ruff_memory_usage::heap_size,
+)]
+#[allow(clippy::needless_pass_by_value, reason = "Salsa owns the query key")]
+pub(crate) fn guarded_symbol_type<'db>(
+    db: &'db dyn Db,
+    file: ProgramFile<'db>,
+    name: Name,
+) -> Option<Type<'db>> {
+    let scope = global_scope(db, file);
+    let symbol = place_table(db, scope).symbol_id(&name)?;
+    let map = use_def_map(db, scope);
+    let binding = map.end_of_scope_symbol_bindings(symbol).as_single()?;
+    if binding.kind != BindingKind::Default || binding.reachability_constraint.is_terminal() {
+        return None;
+    }
+    let definition = binding.binding.definition()?;
+    let sources = map.end_of_scope_declaration_sources(symbol.into());
+    let declaration = sources.declarations().exactly_one().ok()?;
+    if declaration.declaration.definition() != Some(definition)
+        || declaration.reachability_constraint != binding.reachability_constraint
+        || sources.imported_final_candidates().next().is_some()
+        || !definition.is_reexported(db)
+    {
+        return None;
+    }
+
+    inferred_declaration(db, definition)
+        .declared()?
+        .inner_type()
 }
 
 /// Infers the public type of an imported symbol.

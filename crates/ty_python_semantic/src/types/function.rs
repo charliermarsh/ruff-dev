@@ -2030,12 +2030,7 @@ impl<'db> FunctionType<'db> {
     /// computed signature changes. Updated signatures are already stored on the interned function.
     #[salsa::tracked(
         returns(ref),
-        cycle_initial=|db, id, _, function: FunctionType<'db>| {
-            let env = ProgramEnvironment::from_scope(
-                function.literal(db).last_definition.body_scope(db),
-            );
-            CallableSignature::cycle_initial(db, &env, id)
-        },
+        cycle_initial=|_, id, _, _| CallableSignature::cycle_initial(id),
         cycle_fn=|db, cycle, previous, value: CallableSignature<'db>, function: FunctionType<'db>| {
             let env = ProgramEnvironment::from_scope(
                 function.literal(db).last_definition.body_scope(db),

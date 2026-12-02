@@ -144,15 +144,11 @@ impl<'db> CallableSignature<'db> {
         Self::single(Signature::bottom())
     }
 
-    pub(crate) fn cycle_initial(
-        db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
-        id: salsa::Id,
-    ) -> Self {
-        Self::single(Signature::new(
-            Parameters::bottom(),
-            Type::divergent(id).bottom_materialization(db, env),
-        ))
+    /// A recursive return annotation can preserve this marker in the final signature.
+    /// Use the same marker as value inference so that entering the cycle through the
+    /// signature cannot make the return type equivalent to `Never`.
+    pub(crate) fn cycle_initial(id: salsa::Id) -> Self {
+        Self::single(Signature::new(Parameters::bottom(), Type::divergent(id)))
     }
 
     fn is_cycle_initial(&self) -> bool {

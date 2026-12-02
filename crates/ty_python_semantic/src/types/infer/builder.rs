@@ -164,7 +164,7 @@ use ty_python_core::definition::{
     ParameterDefinitionNodeKind, TargetKind, WithItemDefinitionKind,
 };
 use ty_python_core::expression::{Expression, ExpressionContext, ExpressionKind};
-use ty_python_core::narrowing_constraints::ConstraintKey;
+use ty_python_core::narrowing_constraints::{ConstraintKey, ScopedNarrowingConstraint};
 use ty_python_core::node_key::NodeKey;
 use ty_python_core::place::{PlaceExpr, PlaceExprRef};
 use ty_python_core::predicate::PatternPredicate;
@@ -202,6 +202,86 @@ mod typeguard;
 mod typevar;
 
 use super::comparisons;
+
+/// Follow an unmodified module member or `from` import to its guarded declaration.
+/// Only the caller's module scope is handled here. In nested scopes an enclosing
+/// assignment or narrowing can take precedence over the imported type.
+// Keep the speculative builder off the recursive import stack when we fall back.
+#[inline(never)]
+pub(crate) fn guarded_callee_type<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    callee: Expression<'db>,
+) -> Option<Type<'db>> {
+    let scope = callee.scope(db);
+    if !scope.file_scope_id(db).is_global() {
+        return None;
+    }
+    let file = scope.program_file(db);
+    let module = ruff_db::parsed::parsed_module(db, callee.python_file(db)).load(db);
+    let expr = callee.node_ref(db).node(&module);
+    let index = semantic_index(db, file);
+    let place = index.expression_place_use(expr.into())?;
+    let map = index.use_def_map(place.scope);
+    let binding = map.bindings_at_use(place.use_id).as_single()?;
+    if binding.narrowing_constraint.constraint() != ScopedNarrowingConstraint::ALWAYS_TRUE {
+        return None;
+    }
+
+    match expr {
+        ast::Expr::Attribute(attr)
+            if matches!(binding.binding, DefinitionState::Undefined)
+                && attr.attr.as_str() != "__class__"
+                && is_dotted_name(&attr.value) =>
+        {
+            let mut builder = TypeInferenceBuilder::new(
+                db,
+                env,
+                InferenceRegion::Expression(callee, TypeContext::default()),
+                file.file(db),
+                file,
+                index,
+                &module,
+            );
+            // This speculative lookup only answers a reachability question. Ordinary
+            // inference still checks the entire expression and reports diagnostics.
+            builder.context.defuse();
+            builder.context.suppress_diagnostics();
+            builder.context.inference_flags |= InferenceFlags::CHECK_UNBOUND_TYPEVARS;
+            let Type::ModuleLiteral(receiver) =
+                builder.infer_maybe_standalone_expression(&attr.value, TypeContext::default())
+            else {
+                return None;
+            };
+            let ty = receiver
+                .member_lookup(db)
+                .guarded_member_type(db, env, &attr.attr.id)?;
+            // Attribute loads normalize the result even with a single unbound
+            // local binding (e.g. a union may contain an alias for Never).
+            Some(UnionType::normalize_place_types(db, env, &[ty]))
+        }
+        ast::Expr::Name(_) if binding.kind == ty_python_core::BindingKind::Default => {
+            let definition = binding.binding.definition()?;
+            let DefinitionKind::ImportFrom(import) = definition.kind(db) else {
+                return None;
+            };
+            // Assignment recovery can replace the imported type with a local declaration.
+            let symbol = index
+                .place_table(place.scope)
+                .symbol(place.place.as_symbol()?);
+            if crate::place::GlobalDeclarations::new(db, env).may_declare(symbol) {
+                return None;
+            }
+            let source =
+                imports::ResolvedFromImport::resolve(db, scope, index, import.import(&module))
+                    .ok()?;
+            source
+                .lookup?
+                .guarded_member_type(db, env, &import.alias(&module).name.id)
+        }
+        _ => None,
+    }
+}
 
 /// How to determine the binding type for a definition that also declares its target.
 #[derive(Debug, Clone, PartialEq, Eq)]

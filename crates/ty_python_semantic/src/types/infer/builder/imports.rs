@@ -6,7 +6,7 @@ use ty_module_resolver::{
 };
 
 use crate::{
-    TypeQualifiers, add_inferred_python_version_hint_to_diagnostic,
+    Db, TypeQualifiers, add_inferred_python_version_hint_to_diagnostic,
     dependency::{DependencyProjectKind, missing_direct_dependency},
     place::{
         DefinedPlace, Definedness, GlobalDeclarations, Place, PlaceAndQualifiers, Provenance,
@@ -24,7 +24,59 @@ use crate::{
         infer_definition_types,
     },
 };
-use ty_python_core::definition::Definition;
+use ty_python_core::{SemanticIndex, definition::Definition, scope::ScopeId};
+
+/// The module behind a `from` import and the lookup to try before falling
+/// back to a submodule. Resolution failures carry the type to bind for recovery.
+pub(super) struct ResolvedFromImport<'db> {
+    module_name: ModuleName,
+    module: Module<'db>,
+    pub(super) lookup: Option<ModuleMemberLookup<'db>>,
+}
+
+impl<'db> ResolvedFromImport<'db> {
+    pub(super) fn resolve(
+        db: &'db dyn Db,
+        scope: ScopeId<'db>,
+        index: &SemanticIndex<'db>,
+        import_from: &ast::StmtImportFrom,
+    ) -> Result<Self, Type<'db>> {
+        let program_file = scope.program_file(db);
+        let file = program_file.file(db);
+        let importing_file = ImportingFile::File(file, program_file.resolver_environment(db));
+        let module_name = ModuleName::from_import_statement(db, importing_file, import_from)
+            .map_err(|_| Type::unknown())?;
+        if db
+            .analysis_settings(file)
+            .replace_imports_with_any
+            .matches(&module_name)
+            .is_include()
+        {
+            return Err(Type::any());
+        }
+        let module = resolve_module(db, importing_file, &module_name).ok_or_else(Type::unknown)?;
+
+        // A module importing from itself at global scope would look up the very
+        // binding we are inferring. Nested scopes can safely look up globals.
+        let lookup = if Some(file) == module.file(db) && scope.file_scope_id(db).is_global() {
+            None
+        } else {
+            // The index records every ancestor of an explicit import. If the package
+            // is absent, no explicitly imported child can shadow its attributes.
+            Some(ModuleMemberLookup {
+                module,
+                importing_file: (module.kind(db).is_package()
+                    && index.imported_modules().contains(&module_name))
+                .then_some(program_file),
+            })
+        };
+        Ok(Self {
+            module_name,
+            module,
+            lookup,
+        })
+    }
+}
 
 impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     /// Binds an imported value without declaring its type, while preserving inherited `Final`
@@ -497,36 +549,21 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
     ) {
         let db = self.db();
 
-        let importing_file = ImportingFile::File(
-            self.file(),
-            self.program_environment().resolver_environment(db),
-        );
-        let Ok(module_name) = ModuleName::from_import_statement(db, importing_file, import_from)
-        else {
-            self.add_binding(alias.into(), definition)
-                .insert(self, Type::unknown());
-            return;
+        let ResolvedFromImport {
+            module_name,
+            module,
+            lookup,
+        } = match ResolvedFromImport::resolve(db, self.scope(), self.index, import_from) {
+            Ok(resolved) => resolved,
+            Err(ty) => {
+                self.add_binding(alias.into(), definition).insert(self, ty);
+                return;
+            }
         };
 
-        if self
-            .settings()
-            .replace_imports_with_any
-            .matches(&module_name)
-            .is_include()
-        {
-            self.add_binding(alias.into(), definition)
-                .insert(self, Type::any());
-            return;
-        }
-
-        let Some(module) = resolve_module(db, importing_file, &module_name) else {
-            self.add_binding(alias.into(), definition)
-                .insert(self, Type::unknown());
-            return;
-        };
-
-        let importing_file = module.kind(db).is_package().then_some(self.program_file());
-        let module_literal = || ModuleLiteralType::new(db, module, importing_file);
+        let file = self.program_file();
+        let module_literal =
+            || ModuleLiteralType::new(db, module, module.kind(db).is_package().then_some(file));
 
         let name = if let Some(star_import) = definition.kind(db).as_star_import() {
             self.index
@@ -537,29 +574,12 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             &alias.name.id
         };
 
-        // Avoid looking up attributes on a module if a module imports from itself
-        // at the module-global scope, where the import definition itself is one of the
-        // bindings for the symbol being looked up, which would cause a query cycle.
-        //
-        // In nested scopes (e.g. function bodies), the module's global-scope definitions
-        // are resolved independently, so there is no cycle risk and the lookup is safe.
-        let skip_self_referential_member_lookup =
-            Some(self.file()) == module.file(db) && self.scope().file_scope_id(db).is_global();
-
         // Although it isn't the runtime semantics, we go to some trouble to prioritize a submodule
         // over module `__getattr__`, because that's what other type checkers do.
         let mut from_module_getattr = None;
 
         // First try loading the requested attribute from the module.
-        if !skip_self_referential_member_lookup {
-            // The index records every ancestor of an explicit import. If the package is
-            // absent, no explicitly imported child can shadow one of its attributes.
-            // A missing attribute still falls back to submodule resolution below.
-            let lookup = ModuleMemberLookup {
-                module,
-                importing_file: importing_file
-                    .filter(|_| self.index.imported_modules().contains(&module_name)),
-            };
+        if let Some(lookup) = lookup {
             let result = lookup.static_member(db, self.program_environment(), name);
             let error = result.err();
             if let PlaceAndQualifiers {

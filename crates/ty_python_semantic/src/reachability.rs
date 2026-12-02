@@ -205,9 +205,9 @@ use crate::{
         KnownInstanceType, NarrowingConstraint, SpecialFormType, Type, TypeContext, UnionType,
         class_pattern_coverage_target, definite_match_pattern_type,
         definite_match_pattern_type_for_subject, equality_truthiness, expand_type,
-        infer_narrowing_constraints, infer_predicate_truthiness, infer_same_file_expression_type,
-        mapping_pattern_type, pattern_binding_fallthrough_type, same_enum_or_pattern_type,
-        sequence_pattern_type_builder, singleton_pattern_type,
+        guarded_callee_type, infer_narrowing_constraints, infer_predicate_truthiness,
+        infer_same_file_expression_type, mapping_pattern_type, pattern_binding_fallthrough_type,
+        same_enum_or_pattern_type, sequence_pattern_type_builder, singleton_pattern_type,
     },
 };
 use ruff_index::{Idx, IndexSlice};
@@ -1947,6 +1947,17 @@ fn analyze_single_pattern_predicate_kind<'db>(
 fn analyze_non_terminal_call<'db>(db: &'db dyn Db, call: CallableAndCallExpr<'db>) -> Truthiness {
     let callable = call.callable(db);
     let env = ProgramEnvironment::from_scope(callable.scope(db));
+    // An imported callee may have its declared type if reachable and `Never`
+    // otherwise. We treat a callee of type `Never` as non-terminal. If its
+    // declared type gives the same answer, we can skip the reachability check
+    // in the other module and any imports that check would pull in.
+    if !call.is_await(db)
+        && let Some(ty) = guarded_callee_type(db, &env, callable)
+        && non_terminal_from_signatures(db, &env, ty, false) == Some(Truthiness::AlwaysTrue)
+    {
+        return Truthiness::AlwaysTrue;
+    }
+
     // We first infer just the type of the callable. In the most likely case that the function is
     // not marked with `NoReturn`, or that it always returns `NoReturn`, doing so allows us to avoid
     // the more expensive work of inferring the entire call expression (which could involve
@@ -1969,17 +1980,28 @@ pub(crate) fn is_non_terminal_call<'db>(
     is_await: bool,
     call_type: impl FnOnce() -> Type<'db>,
 ) -> Truthiness {
+    non_terminal_from_signatures(db, env, ty, is_await)
+        .unwrap_or_else(|| Truthiness::from(!call_type().is_equivalent_to(db, env, Type::Never)))
+}
+
+/// Returns `None` when we need the result of the particular call.
+fn non_terminal_from_signatures<'db>(
+    db: &'db dyn Db,
+    env: &ProgramEnvironment<'db>,
+    ty: Type<'db>,
+    is_await: bool,
+) -> Option<Truthiness> {
     // Short-circuit for well-known types that are known not to return `Never` when called. Without
     // the short-circuit, we've seen that threads keep blocking each other because they all try to
     // acquire Salsa's `CallableType` lock that ensures each type is only interned once. The lock is
     // so heavily congested because there are only very few dynamic types, in which case Salsa's
     // sharding the locks by value doesn't help much. See <https://github.com/astral-sh/ty/issues/968>.
     if matches!(ty, Type::Dynamic(_)) {
-        return Truthiness::AlwaysTrue;
+        return Some(Truthiness::AlwaysTrue);
     }
 
     let Some(callables) = ty.try_upcast_to_callable(db, env) else {
-        return Truthiness::AlwaysTrue;
+        return Some(Truthiness::AlwaysTrue);
     };
 
     let mut no_overloads_return_never = true;
@@ -1994,11 +2016,11 @@ pub(crate) fn is_non_terminal_call<'db>(
     }
 
     if no_overloads_return_never && !any_overload_is_generic && !is_await {
-        Truthiness::AlwaysTrue
-    } else if all_overloads_return_never || call_type().is_equivalent_to(db, env, Type::Never) {
-        Truthiness::AlwaysFalse
+        Some(Truthiness::AlwaysTrue)
+    } else if all_overloads_return_never {
+        Some(Truthiness::AlwaysFalse)
     } else {
-        Truthiness::AlwaysTrue
+        None
     }
 }
 
@@ -2353,9 +2375,10 @@ impl<'db> DeclarationsIteratorExtension<'db> for DeclarationsIterator<'_, 'db> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::tests::setup_db;
+    use crate::db::tests::{TestDb, setup_db};
     use ruff_db::files::system_path_to_file;
     use ruff_db::system::DbWithWritableSystem as _;
+    use ruff_db::testing::{assert_function_query_was_not_run, assert_function_query_was_run};
     use ty_python_core::ProgramFile;
     use ty_python_core::narrowing_constraints::InteriorNode;
     use ty_python_core::predicate::Predicates;
@@ -2443,6 +2466,85 @@ class TargetB:
         // Enter the range directly so it becomes the cycle head when inferring `other.target`
         // reaches the other module and then re-enters this scope.
         analyze_non_terminal_call_range(&db, setup_scope, 0, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn non_terminal_imported_calls_skip_provider_reachability() -> anyhow::Result<()> {
+        for source in [
+            "import provider\nprovider.start()",
+            "from provider import start\nstart()",
+        ] {
+            let mut db = setup_db();
+            db.write_files([
+                ("/src/guard.py", "def prepare() -> None: ..."),
+                ("/src/client.py", source),
+            ])?;
+            let client = system_path_to_file(&db, "/src/client.py")?;
+            let guard = system_path_to_file(&db, "/src/guard.py")?;
+            let reaches_end = |db: &TestDb| {
+                let file = ProgramFile::new(db, client, db.program_environment().program(db));
+                is_end_of_scope_reachable(db, FileScopeId::global().to_scope_id(db, file))
+            };
+            let set_return = |db: &mut TestDb, annotation: &str| {
+                db.write_dedented(
+                    "/src/provider.py",
+                    &format!(
+                        r#"
+                        from typing import NoReturn
+                        import guard
+
+                        guard.prepare()
+                        def start(){annotation}: ...
+                        "#
+                    ),
+                )
+            };
+
+            // Whether `prepare` returns cannot affect the caller in either case.
+            for annotation in ["", " -> None"] {
+                set_return(&mut db, annotation)?;
+                assert!(reaches_end(&db));
+                let events = db.take_salsa_events();
+                let file = ProgramFile::new(&db, guard, db.program_environment().program(&db));
+                assert_function_query_was_not_run(&db, semantic_index, file, &events);
+            }
+
+            // A terminal signature makes the guard matter. When `prepare` stops,
+            // `start` has type Never, which does not terminate the caller.
+            set_return(&mut db, " -> NoReturn")?;
+            assert!(!reaches_end(&db));
+            let events = db.take_salsa_events();
+            let file = ProgramFile::new(&db, guard, db.program_environment().program(&db));
+            assert_function_query_was_run(&db, semantic_index, file, &events);
+
+            db.write_file(
+                "/src/guard.py",
+                "from typing import NoReturn\ndef prepare() -> NoReturn: ...",
+            )?;
+            assert!(reaches_end(&db));
+            db.write_file("/src/guard.py", "def prepare() -> None: ...")?;
+            assert!(!reaches_end(&db));
+
+            set_return(&mut db, "")?;
+            assert!(reaches_end(&db));
+
+            db.write_dedented(
+                "/src/provider.py",
+                r#"
+                from typing import NoReturn, overload
+
+                print("initializing")
+
+                @overload
+                def start() -> NoReturn: ...
+                @overload
+                def start(x: int) -> None: ...
+                def start(x=0): ...
+                "#,
+            )?;
+            assert!(!reaches_end(&db));
+        }
         Ok(())
     }
 
