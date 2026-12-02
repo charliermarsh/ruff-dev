@@ -1,9 +1,12 @@
 use crate::ast_node_ref::AstNodeRef;
 use crate::db::Db;
-use crate::scope::ScopeId;
-use crate::{Program, ProgramFile};
+use crate::definition::{Definition, DefinitionKind};
+use crate::reachability_constraints::ScopedReachabilityConstraintId;
+use crate::scope::{ScopeId, ScopeKind};
+use crate::{BindingKind, Program, ProgramFile, SemanticIndex};
 use ruff_db::PythonFile;
 use ruff_db::files::File;
+use ruff_db::parsed::ParsedModuleRef;
 use ruff_python_ast as ast;
 use salsa;
 
@@ -175,6 +178,93 @@ impl<'db> Expression<'db> {
             },
             kind,
         )
+    }
+
+    /// Find a local value that a loop predicate tests directly.
+    ///
+    /// Only consider tests of a name or comparisons with a literal. A compound
+    /// condition may short-circuit before it ever evaluates the name.
+    pub fn loop_predicate_binding(
+        self,
+        db: &'db dyn Db,
+        index: &SemanticIndex<'db>,
+        module: &ParsedModuleRef,
+    ) -> Option<Definition<'db>> {
+        fn literal(expr: &ast::Expr) -> bool {
+            expr.is_literal_expr()
+                || matches!(expr, ast::Expr::UnaryOp(op)
+                    if matches!(op.op, ast::UnaryOp::UAdd | ast::UnaryOp::USub)
+                        && op.operand.is_number_literal_expr())
+        }
+
+        if !matches!(
+            self.kind(db),
+            ExpressionKind::Predicate { in_loop: true, .. }
+        ) {
+            return None;
+        }
+
+        let name = match self.node_ref(db).node(module) {
+            ast::Expr::Name(name) => name,
+            ast::Expr::Compare(test) if test.ops.len() == 1 => {
+                let left = test.first_operand();
+                let right = test.second_operand();
+                if literal(right) {
+                    left.as_name_expr()?
+                } else if literal(left) {
+                    right.as_name_expr()?
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        if name.is_invalid() {
+            return None;
+        }
+        let usage = index.expression_place_use(ast::ExprRef::Name(name))?;
+        if index.scope(usage.scope).kind() != ScopeKind::Function
+            || !db.should_check_file(self.file(db))
+        {
+            return None;
+        }
+
+        let use_def = index.use_def_map(usage.scope);
+        let mut bindings = use_def.bindings_at_use(usage.use_id);
+        let first = bindings.next()?;
+        let definition = first.binding.definition()?;
+        if first.kind != BindingKind::Default
+            || !matches!(definition.kind(db), DefinitionKind::Assignment(a) if a.unpack().is_none())
+        {
+            return None;
+        }
+
+        // A single assignment is interesting when control flow can narrow its value.
+        let Some(next) = bindings.next() else {
+            return (!first.narrowing_constraint.constraint().is_terminal()
+                && !matches!(
+                    first.reachability_constraint,
+                    ScopedReachabilityConstraintId::ALWAYS_TRUE
+                        | ScopedReachabilityConstraintId::ALWAYS_FALSE
+                        | ScopedReachabilityConstraintId::AMBIGUOUS
+                ))
+            .then_some(definition);
+        };
+
+        // For an initialized loop variable, the recursive dependency runs via
+        // the header where assignments from different paths meet.
+        if next.kind != BindingKind::LoopHeader || bindings.next().is_some() {
+            return None;
+        }
+        let binding = next.binding.definition()?;
+        let DefinitionKind::LoopHeader(header) = binding.kind(db) else {
+            return None;
+        };
+        use_def
+            .loop_header(header.loop_header_id())
+            .bindings_for_place(header.place())
+            .nth(1)
+            .map(|_| binding)
     }
 
     /// The expression node.

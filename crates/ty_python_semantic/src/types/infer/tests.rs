@@ -682,6 +682,82 @@ fn aliased_receiver_type_is_independent_of_file_order() -> anyhow::Result<()> {
 }
 
 #[test]
+fn narrowed_loop_local_tracks_assignment_and_guard() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_dedented(
+        "/src/main.py",
+        r#"
+        from typing import reveal_type
+        from source import enabled, read
+
+        def check(index: int):
+            while index > 0:
+                item = read(index)
+                index -= 1
+                if item is None:
+                    continue
+                if item and enabled:
+                    reveal_type(item)
+        "#,
+    )?;
+
+    for (value, enabled, expected) in [
+        ("str", "True", "str & ~AlwaysFalsy"),
+        ("int", "True", "int & ~AlwaysFalsy"),
+        ("int", "False", "Never"),
+        ("str", "True", "str & ~AlwaysFalsy"),
+    ] {
+        db.write_dedented(
+            "/src/source.pyi",
+            &format!(
+                r#"
+                from typing import Literal
+
+                enabled: Literal[{enabled}]
+                def read(index: int) -> {value} | None: ...
+                "#
+            ),
+        )?;
+        assert_revealed_type(&db, "/src/main.py", expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn loop_carried_local_tracks_multiple_assignments() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_dedented(
+        "/src/main.py",
+        r#"
+        from typing import reveal_type
+        from source import read
+
+        def check(index: int):
+            item = read(index)
+            while index > 0:
+                if index == 1:
+                    break
+                if item is not None and index:
+                    reveal_type(item)
+                index -= 1
+                if index % 2:
+                    item = read(index)
+                else:
+                    item = read(-index)
+        "#,
+    )?;
+
+    for value in ["str", "int", "str"] {
+        db.write_file(
+            "/src/source.pyi",
+            format!("def read(index: int) -> {value} | None: ...\n"),
+        )?;
+        assert_revealed_type(&db, "/src/main.py", value);
+    }
+    Ok(())
+}
+
+#[test]
 fn loop_predicate_tracks_changes_to_bool_method() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_dedented(

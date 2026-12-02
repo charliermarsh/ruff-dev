@@ -7160,12 +7160,32 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         })
     }
 
+    /// For a loop condition like `if item and enabled`, the visibility of `item`
+    /// can depend on many earlier predicates. Request its defining value from
+    /// the enclosing Boolean expression before inferring the operand. We still
+    /// infer the operand normally to apply narrowing and check visibility.
+    ///
+    /// Keep the binding lookup off the recursive path. Its temporaries would
+    /// otherwise increase stack usage at every level of nested loop predicates.
+    #[inline(never)]
+    fn infer_loop_operand_binding(&self, expression: &ast::Expr) {
+        if matches!(expression, ast::Expr::Name(_) | ast::Expr::Compare(_))
+            && !self.is_deferred()
+            && let Some(operand) = self.index.try_expression(expression)
+            && let Some(binding) =
+                operand.loop_predicate_binding(self.db(), self.index, self.module())
+        {
+            let _ = infer_definition_types(self.db(), binding);
+        }
+    }
+
     fn infer_maybe_standalone_expression_with_collection_literal_peer_context(
         &mut self,
         expression: &ast::Expr,
         tcx: TypeContext<'db>,
         peer_ty: Option<Type<'db>>,
     ) -> Type<'db> {
+        self.infer_loop_operand_binding(expression);
         self.infer_with_collection_literal_peer_context(expression, tcx, peer_ty, |builder, tcx| {
             builder.infer_maybe_standalone_expression(expression, tcx)
         })
