@@ -8429,12 +8429,14 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         infer_elt_expression: &mut dyn FnMut(&mut Self, ArgExpr<'db, 'expr>) -> Type<'db>,
         tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
+        let mut previous_retry = None;
         self.infer_collection_with_union_context(tcx, |builder, tcx| {
             builder.infer_collection_literal_impl(
                 collection_class,
                 collection_expr,
                 elts,
                 infer_elt_expression,
+                &mut previous_retry,
                 tcx,
             )
         })
@@ -8503,6 +8505,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         collection_expr: Option<ast::ExprRef<'_>>,
         elts: &[[Option<&'expr ast::Expr>; N]],
         infer_elt_expression: &mut dyn FnMut(&mut Self, ArgExpr<'db, 'expr>) -> Type<'db>,
+        previous_retry: &mut Option<CollectionRetry<'db, N>>,
         tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
         let db = self.db();
@@ -8531,15 +8534,28 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
             LazyCell::new(|| Type::instance(db, env, class.identity_specialization(db)));
         let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
 
-        // Remove any union elements of that are unrelated to the collection type.
-        //
-        // For example, we only want the `list[int]` from `annotation: list[int] | None` if
-        // `collection_ty` is `list`.
+        // If no individual union member fits a collection literal, we retry with the whole
+        // union. Sibling literals of the same class can share the result of filtering out
+        // disjoint members, even when we infer different element types for each literal.
         let tcx = tcx.map(|annotation| {
-            let collection_ty = collection_class.to_instance(db, env);
-            annotation
-                .discard_disjoint_union_elements(db, env, collection_ty, inferable)
-                .or_never()
+            let filter = || {
+                let collection_ty = collection_class.to_instance(db, env);
+                annotation
+                    .discard_disjoint_union_elements(db, env, collection_ty, inferable)
+                    .or_never()
+            };
+
+            if annotation.is_union()
+                && let Some(cache) = &self.expression_cache
+            {
+                *cache
+                    .borrow_mut()
+                    .collection_contexts
+                    .entry((collection_class, annotation))
+                    .or_insert_with(filter)
+            } else {
+                filter()
+            }
         });
 
         // Collect type constraints from the declared element types.
@@ -9021,15 +9037,36 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         if let Some(expected) = retry_target
             && !collection_ty.is_assignable_to(db, env, expected)
         {
-            let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
-            for (typevar, mut bounds) in elt_tys.zip(element_bounds) {
+            // Different alternatives of a union can infer the same element bounds.
+            // Once we drop the expected type, only those bounds and the tuple promotion
+            // constraints affect the result. Still infer the elements for each alternative.
+            for bounds in &mut element_bounds {
                 bounds.dedup();
-                for bound in bounds {
+            }
+            if let Some(previous) = previous_retry
+                && previous.bounds == element_bounds
+                && previous.promotion == tuple_size_promotion_constraints
+            {
+                return Some(previous.ty);
+            }
+
+            // Start with a fresh arena so the order in which the first solve interned
+            // constraints cannot influence the retry.
+            let constraints = ConstraintSetBuilder::new();
+            let mut builder = SpecializationBuilder::new(db, env, &constraints, generic_context);
+            for (typevar, bounds) in elt_tys.zip(&element_bounds) {
+                for &bound in bounds {
                     builder.infer(Type::TypeVar(typevar), bound).ok()?;
                 }
             }
 
-            return solve(&mut builder);
+            let ty = solve(&mut builder)?;
+            *previous_retry = Some(CollectionRetry {
+                bounds: element_bounds,
+                promotion: tuple_size_promotion_constraints,
+                ty,
+            });
+            return Some(ty);
         }
 
         Some(collection_ty)
@@ -9177,6 +9214,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         scope: ScopeId<'db>,
         tcx: TypeContext<'db>,
     ) -> Option<Type<'db>> {
+        let mut previous_retry = None;
         self.infer_collection_with_union_context(tcx, |builder, narrowed_tcx| {
             let inference = infer_scope_types(builder.db(), scope, narrowed_tcx);
             builder.extend_scope(inference);
@@ -9186,6 +9224,7 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
                 Some(collection_expr),
                 &[elements],
                 &mut |_builder, (_, elt, _)| inference.expression_type(elt),
+                &mut previous_retry,
                 narrowed_tcx,
             )
         })
@@ -13447,6 +13486,13 @@ struct ChainedBooleanResult<'db> {
     preceding_truthiness: Truthiness,
 }
 
+/// The last specialization inferred without the expected type for one collection literal.
+struct CollectionRetry<'db, const N: usize> {
+    bounds: [Vec<Type<'db>>; N],
+    promotion: TupleSizePromotionConstraints<'db>,
+    ty: Type<'db>,
+}
+
 /// An expression cache shared across builders during multi-inference.
 ///
 /// This provides a cheap way of reusing inference results without the overhead
@@ -13454,6 +13500,7 @@ struct ChainedBooleanResult<'db> {
 #[derive(Default)]
 struct ExpressionCache<'db> {
     entries: FxHashMap<ExpressionNodeKey, ExpressionCacheEntries<'db>>,
+    collection_contexts: FxHashMap<(KnownClass, Type<'db>), Type<'db>>,
 }
 
 impl<'db> ExpressionCache<'db> {

@@ -1811,6 +1811,17 @@ fn benchmark_dict_literal_union_context(criterion: &mut Criterion) {
     );
 }
 
+/// Only the second alternative accepts the table. While checking the first, ty can
+/// reuse the same filtered union for each row.
+fn benchmark_nested_list_union_context(criterion: &mut Criterion) {
+    let alternatives = (0..12).map(|i| format!("list[Literal[{i}]]")).join(" | ");
+    let rows = ["[None]"; 64].join(", ");
+    let code = format!(
+        "from typing import Literal\nrows: list[{alternatives}] | list[list[None]] = [{rows}]"
+    );
+    benchmark_micro_case(criterion, "ty_micro[nested_list_union_context]", &code);
+}
+
 fn benchmark_typed_dict_union_assignability(criterion: &mut Criterion) {
     let variants = |name: &str, count| {
         (0..count)
@@ -3294,6 +3305,7 @@ criterion_group!(
     benchmark_vararg_parameter_type_accumulation,
     benchmark_typed_dict_get_large_literal_union,
     benchmark_dict_literal_union_context,
+    benchmark_nested_list_union_context,
     benchmark_typed_dict_union_assignability,
     benchmark_very_large_tuple,
     benchmark_nested_tuple_comparison,

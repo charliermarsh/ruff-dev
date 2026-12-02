@@ -604,6 +604,16 @@ x3: list[A] | str = [reveal_type({"value": 1})]  # revealed: A
 reveal_type(x3)  # revealed: list[A]
 ```
 
+Two alternatives can infer the same lambda type and both reject it. Here the first two expect a
+function of two arguments. The third accepts the lambda and supplies the type of its parameter.
+
+```py
+type Callbacks = list[Callable[[int, int], int]] | list[Callable[[int, str], int]] | list[Callable[[bytes], bytes]]
+
+callbacks: Callbacks = [lambda x: reveal_type(x)]  # revealed: bytes
+reveal_type(callbacks)  # revealed: list[(bytes, /) -> bytes]
+```
+
 When a literal instead produces multiple valid specializations, diagnostics fall back to the types
 inferred without type context.
 

@@ -114,7 +114,7 @@ fn may_be_tuple<'db>(db: &'db dyn Db, env: &ProgramEnvironment<'db>, ty: Type<'d
 }
 
 /// Tracks the typevars of a collection to which tuple size promotion should **not** apply.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(crate) struct TupleSizePromotionConstraints<'db> {
     blocked_typevars: FxHashSet<BoundTypeVarIdentity<'db>>,
 }
