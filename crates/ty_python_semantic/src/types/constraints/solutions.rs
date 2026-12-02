@@ -243,6 +243,15 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         if polarity == Polarity::Positive
             && path.assignments.is_empty()
             && self.explored_nodes.is_empty()
+            && self.pending.is_empty()
+            && let Some(validations) = validations
+            && let Some(result) = self.project_lower_choices(db, env, storage, node, validations)
+        {
+            return result;
+        }
+        if polarity == Polarity::Positive
+            && path.assignments.is_empty()
+            && self.explored_nodes.is_empty()
             && let Some(validations) = validations
             && let Some(limits) = &self.limits.traversal
             && let Some((visits, bounds_per_path)) =
@@ -336,6 +345,19 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         // terminal, and use the same pair orientation as PathAssignments.
         atoms.sort_unstable_by_key(|atom| self.source_orders.get_index_of(atom));
         atoms.push(*upper);
+        self.require_independent_bounds(db, env, storage, &atoms)?;
+        Some((visits, bounds_per_path))
+    }
+
+    /// Reject implications that can add, remove, or contradict a choice on a path.
+    /// Keep the same pair orientation as sequent discovery.
+    fn require_independent_bounds(
+        &self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &ConstraintSetStorage<'db>,
+        atoms: &[AtomicConstraintId],
+    ) -> Option<()> {
         for (i, &id) in atoms.iter().enumerate() {
             let atom = storage.atomic_constraint_data(id);
             if SequentMap::for_constraint(db, env, atom, self.inferable)
@@ -354,7 +376,190 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 return None;
             }
         }
-        Some((visits, bounds_per_path))
+        Some(())
+    }
+
+    /// Project a product of independent lower-bound alternatives for one bounded variable.
+    /// For example, `(A ≤ T or B ≤ T) and C ≤ T` has two paths. Both the upper-bound
+    /// check and any diagnostic use the same ordered union of the chosen lower bounds.
+    /// Without any implications or symbolic evidence we can form each union just once.
+    fn project_lower_choices(
+        &mut self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        mut node: NodeId,
+        validations: &Validations<'db>,
+    ) -> Option<ControlFlow<ProjectionError>> {
+        let limits = self.limits.traversal.as_ref()?;
+        if self.remaining_valid.is_some()
+            || !matches!(
+                self.limits.construction,
+                super::ConstructionBudget::Unlimited
+            )
+            || validations.upper_bounds.len() != 1
+            || !validations.constrained.is_empty()
+        {
+            return None;
+        }
+        let (&variable, upper) = validations.upper_bounds.first()?;
+        let &[upper_id] = upper.constraints.as_deref()? else {
+            return None;
+        };
+        let AtomicConstraint::ConcreteUpper(upper) = storage.atomic_constraint_data(upper_id)
+        else {
+            return None;
+        };
+        if upper.typevar != variable
+            || upper.provenance != ConstraintProvenance::VALIDITY
+            || self.source_orders.contains(&upper_id)
+            || !variable.is_inferable(db, self.inferable)
+        {
+            return None;
+        }
+
+        // A binary choice joins at the same suffix. A mandatory bound has no
+        // uncertain edge. Enumerating the choices in diagram order preserves
+        // the true-before-uncertain traversal, even when source order differs.
+        let mut alternatives = Vec::new();
+        let mut paths = 1usize;
+        let mut visits = 0usize;
+        let mut depth = 0usize;
+        while !node.is_terminal() {
+            if alternatives.len() >= limits.remaining_visits.isqrt() {
+                return None;
+            }
+            let first = storage.interior_node_data(node);
+            if first.if_false != ALWAYS_FALSE {
+                return None;
+            }
+            visits = visits.checked_add(paths)?;
+            depth += 1;
+            let atom = first.constraint.as_atomic(storage)?;
+            if first.if_uncertain == ALWAYS_FALSE {
+                alternatives.push((atom, 0, false));
+            } else {
+                if first.if_uncertain.is_terminal() {
+                    return None;
+                }
+                let second = storage.interior_node_data(first.if_uncertain);
+                if second.if_true != first.if_true
+                    || second.if_false != ALWAYS_FALSE
+                    || second.if_uncertain != ALWAYS_FALSE
+                {
+                    return None;
+                }
+                visits = visits.checked_add(paths)?;
+                alternatives.push((atom, paths, false));
+                alternatives.push((second.constraint.as_atomic(storage)?, paths, true));
+                paths = paths.checked_mul(2)?;
+            }
+            node = first.if_true;
+        }
+        // Leave small products and potentially exhausted budgets to the ordinary walk.
+        // Each leaf visits its terminal and scans its bounds once, twice on failure.
+        if node != ALWAYS_TRUE
+            || paths <= alternatives.len()
+            || alternatives.is_empty()
+            || paths > limits.remaining_paths
+            || visits.checked_add(paths.checked_mul(2 * depth + 1)?)? > limits.remaining_visits
+        {
+            return None;
+        }
+
+        alternatives.sort_unstable_by_key(|&(id, _, _)| self.source_orders.get_index_of(&id));
+        let mut bounds = Vec::with_capacity(alternatives.len());
+        for &(id, prefix_paths, alternate) in &alternatives {
+            let AtomicConstraint::ConcreteLower(lower) = storage.atomic_constraint_data(id) else {
+                return None;
+            };
+            if lower.typevar != variable
+                || lower.provenance != ConstraintProvenance::INFERRED
+                || any_over_type_expanding_aliases(db, env, lower.bound, Type::is_type_var)
+                || lower.bound.has_unspecialized_type_var(db, env)
+            {
+                return None;
+            }
+            // A mandatory bound has no choice bit and appears on every path.
+            let mask = paths.checked_div(prefix_paths).unwrap_or(0) / 2;
+            bounds.push((
+                self.source_orders.get_index_of(&id)?,
+                mask,
+                alternate,
+                lower.bound,
+            ));
+        }
+        let mut atoms: Vec<_> = alternatives.into_iter().map(|(id, _, _)| id).collect();
+        atoms.push(upper_id);
+        self.require_independent_bounds(db, env, storage, &atoms)?;
+
+        let upper_order = self.source_orders.insert_full(upper_id).0;
+        let mut validity_upper = super::UpperBound::default();
+        validity_upper.add_clause(upper.provenance, upper.bound);
+        validity_upper.shrink_to_fit();
+        visits += paths;
+        for index in 0..paths {
+            let mut source_orders = Vec::with_capacity(depth + 1);
+            let mut solver = CandidateTypeVarSolver::default();
+            for &(order, mask, alternate, ty) in &bounds {
+                // Earlier choices vary more slowly than later ones.
+                if (index & mask != 0) == alternate {
+                    source_orders.push(order);
+                    solver.add_lower(ConstraintProvenance::INFERRED, ty);
+                }
+            }
+            visits += depth;
+            let mut solution = match solver.finish(
+                db,
+                env,
+                storage,
+                variable,
+                self.inferable,
+                self.limits.construction,
+            ) {
+                Ok(Some(solution)) => solution,
+                Ok(None) => continue,
+                Err(error) => return Some(ControlFlow::Break(error)),
+            };
+            let lower = solution.effective_lower(db, env, EvidenceSource::All);
+            let valid = lower.is_never()
+                || match validity_upper.permits_lower_bound(
+                    db,
+                    env,
+                    storage,
+                    self.inferable,
+                    EvidenceSource::All,
+                    lower,
+                    self.limits.construction,
+                ) {
+                    Ok(valid) => valid,
+                    Err(error) => return Some(ControlFlow::Break(error)),
+                };
+            let validity = if valid {
+                source_orders.push(upper_order);
+                solution.upper = validity_upper.clone();
+                SolutionValidity::Valid
+            } else {
+                visits += depth;
+                SolutionValidity::Invalid(Box::new([SolutionViolation {
+                    bound_typevar: variable,
+                    variance: solution.variance(),
+                    kind: SolutionViolationKind::UpperBound(Some(lower)),
+                }]))
+            };
+            self.pending.push(PendingCandidateSolution {
+                candidate: CandidateSolution {
+                    typevars: Box::new([solution]),
+                    validity,
+                },
+                source_orders,
+            });
+        }
+        if let Some(limits) = &mut self.limits.traversal {
+            limits.remaining_visits -= visits;
+            limits.remaining_paths -= paths;
+        }
+        Some(ControlFlow::Continue(()))
     }
 
     /// Visit a BDD node and all of its descendants, invoking the `process_satisfied` callback for
