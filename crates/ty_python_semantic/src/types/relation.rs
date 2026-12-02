@@ -1,9 +1,10 @@
 use crate::ProgramEnvironment;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::hash::BuildHasher;
 
 use itertools::Itertools;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::place::{DefinedPlace, Place};
 use crate::types::callable::CallableTypeKind;
@@ -1056,31 +1057,6 @@ impl<'db> Type<'db> {
         env: &ProgramEnvironment<'db>,
         other: Type<'db>,
     ) -> bool {
-        // Comparing inferred signatures can depend on the union being simplified. Preserve
-        // failed redundancy checks during a cycle so changes to that union cannot make the
-        // comparison alternate between true and false. Keeping an extra alternative is safe.
-        #[salsa::tracked(
-            returns(copy),
-            cycle_initial=|_, _, _, _| true,
-            cycle_fn=|_, _, previous: &bool, current: bool, _| *previous && current,
-            heap_size=ruff_memory_usage::heap_size,
-        )]
-        fn is_redundant_with_impl<'db>(db: &'db dyn Db, types: TypePair<'db>) -> bool {
-            let program = types.program(db);
-            let env = ProgramEnvironment::from_program(program);
-            types
-                .first(db)
-                .has_relation_to(
-                    db,
-                    &env,
-                    types.second(db),
-                    ConstraintSetBuilder::new().unlimited(),
-                    TypeVarSet::None,
-                    TypeRelation::Redundancy { pure: false },
-                )
-                .is_always_satisfied(db, &env, TypeVarSet::None)
-        }
-
         if self == other {
             return true;
         }
@@ -1094,7 +1070,13 @@ impl<'db> Type<'db> {
         }
 
         let program = env.program(db);
-        is_redundant_with_impl(db, TypePair::new(db, program, self, other))
+        // Order only the storage key. A hash collision simply means that the two
+        // directions get separate keys, since Salsa still compares the full types.
+        if FxBuildHasher.hash_one(self) <= FxBuildHasher.hash_one(other) {
+            RedundancyPair::new(db, program, self, other).first_redundant_with_second(db)
+        } else {
+            RedundancyPair::new(db, program, other, self).second_redundant_with_first(db)
+        }
     }
 
     /// Return `true` if `self` is redundant with `other` under the pure redundancy relation.
@@ -3280,6 +3262,14 @@ impl<'a, 'c, 'db> TypeRelationChecker<'a, 'c, 'db> {
                 self.never()
             }
 
+            // Check a `NewType` against a protocol using the `NewType` itself as the receiver of its
+            // members, so that a base-type method returning `Self` returns the `NewType` rather
+            // than the concrete base type.
+            (Type::NewTypeInstance(_), Type::ProtocolInstance(target_proto)) => self
+                .with_recursion_guard(db, source, target, || {
+                    self.check_type_satisfies_protocol(db, source, source, target_proto)
+                }),
+
             // All other `NewType` assignments fall back to the concrete base type.
             // This case must come after the TypeVar cases above, so that when checking
             // `NewType <: TypeVar`, we use the TypeVar handling rather than falling back
@@ -5329,4 +5319,79 @@ impl<'a, 'c, 'db> DisjointnessChecker<'a, 'c, 'db> {
             )
         })
     }
+}
+
+/// Union simplification usually asks about both directions of a pair. Share the
+/// operands, but keep the answers lazy and independent, including during cycles.
+#[salsa::interned(debug, heap_size=ruff_memory_usage::heap_size)]
+struct RedundancyPair<'db> {
+    #[returns(copy)]
+    program: Program<'db>,
+    #[returns(copy)]
+    first: Type<'db>,
+    #[returns(copy)]
+    second: Type<'db>,
+}
+
+#[salsa::tracked]
+impl<'db> RedundancyPair<'db> {
+    #[salsa::tracked(
+        returns(copy),
+        cycle_initial=redundancy_cycle_initial,
+        cycle_fn=redundancy_cycle_recover,
+        heap_size=ruff_memory_usage::heap_size,
+    )]
+    fn first_redundant_with_second(self, db: &'db dyn Db) -> bool {
+        self.check(db, self.first(db), self.second(db))
+    }
+
+    #[salsa::tracked(
+        returns(copy),
+        cycle_initial=redundancy_cycle_initial,
+        cycle_fn=redundancy_cycle_recover,
+        heap_size=ruff_memory_usage::heap_size,
+    )]
+    fn second_redundant_with_first(self, db: &'db dyn Db) -> bool {
+        self.check(db, self.second(db), self.first(db))
+    }
+
+    fn check(self, db: &'db dyn Db, source: Type<'db>, target: Type<'db>) -> bool {
+        let env = ProgramEnvironment::from_program(self.program(db));
+        source
+            .has_relation_to(
+                db,
+                &env,
+                target,
+                ConstraintSetBuilder::new().unlimited(),
+                TypeVarSet::None,
+                TypeRelation::Redundancy { pure: false },
+            )
+            .is_always_satisfied(db, &env, TypeVarSet::None)
+    }
+}
+
+fn redundancy_cycle_initial(
+    _db: &dyn Db,
+    _id: salsa::Id,
+    _previous: Option<&bool>,
+    _pair: RedundancyPair<'_>,
+) -> bool {
+    true
+}
+
+// Comparing inferred signatures can depend on the union being simplified. Preserve
+// failed redundancy checks during a cycle so changes to that union cannot make the
+// comparison alternate between true and false. Keeping an extra alternative is safe.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Salsa passes the previous value by reference"
+)]
+fn redundancy_cycle_recover(
+    _db: &dyn Db,
+    _cycle: &salsa::Cycle,
+    previous: &bool,
+    current: bool,
+    _pair: RedundancyPair<'_>,
+) -> bool {
+    *previous && current
 }
