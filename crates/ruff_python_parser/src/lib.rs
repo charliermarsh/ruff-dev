@@ -290,6 +290,19 @@ pub fn parse_unchecked(source: &str, options: ParseOptions) -> Parsed<Mod> {
     Parser::new(source, options).parse()
 }
 
+#[cfg(feature = "prelexed")]
+/// Parse a syntax-checked bundled module using its original raw token stream.
+/// Only for use with a lexicon generated from the same source by this parser.
+pub fn parse_lexed_module(
+    source: &str,
+    options: ParseOptions,
+    lexicon: &'static lexer::Lexicon,
+    module: &lexer::LexedModule,
+) -> Parsed<Mod> {
+    let tokens = token_source::TokenSource::from_lexicon(source, lexicon, module.tokens.clone());
+    Parser::with_tokens(source, TextSize::default(), options, tokens).parse()
+}
+
 /// Parse the given Python source code using the specified [`PySourceType`].
 pub fn parse_unchecked_source(source: &str, source_type: PySourceType) -> Parsed<ModModule> {
     // SAFETY: Safe because `PySourceType` always parses to a `ModModule`

@@ -64,6 +64,8 @@ insta = { workspace = true, features = ["filters", "json", "redactions"] }
 tempfile = { workspace = true }
 
 [features]
+# Enable token replay for bundled typeshed stubs in ty.
+prelexed = ["ruff_python_parser/prelexed"]
 cache = ["ruff_cache"]
 junit = ["dep:quick-xml", "dep:strip-ansi-escapes"]
 os = ["ignore", "dep:etcetera", "dep:same-file", "dep:which"]

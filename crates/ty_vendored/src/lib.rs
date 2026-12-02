@@ -2,7 +2,9 @@
     clippy::disallowed_methods,
     reason = "Prefer System trait methods over std methods in ty crates"
 )]
-use ruff_db::vendored::VendoredFileSystem;
+use ruff_db::vendored::{BundledModules, VendoredFileSystem};
+use ruff_python_ast::token::{TokenFlags, TokenKind};
+use ruff_python_parser::lexer::{LexedModule, Lexicon};
 use std::sync::LazyLock;
 
 /// The source commit of the vendored typeshed.
@@ -15,9 +17,22 @@ static_assertions::const_assert_eq!(SOURCE_COMMIT.len(), 40);
 // Luckily this crate will fail to build if this file isn't available at build time.
 static TYPESHED_ZIP_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/zipped_typeshed.zip"));
 
+include!(concat!(env!("OUT_DIR"), "/lexicon.rs"));
+
+static BUNDLE: BundledModules = BundledModules {
+    archive: TYPESHED_ZIP_BYTES,
+    modules: MODULES,
+    lexicon: Lexicon {
+        shapes: SHAPES,
+        indices: include_bytes!(concat!(env!("OUT_DIR"), "/tokens.bin"))
+            .as_chunks::<2>()
+            .0,
+    },
+};
+
 pub fn file_system() -> &'static VendoredFileSystem {
     static VENDORED_TYPESHED_STUBS: LazyLock<VendoredFileSystem> =
-        LazyLock::new(|| VendoredFileSystem::new_static(TYPESHED_ZIP_BYTES).unwrap());
+        LazyLock::new(|| VendoredFileSystem::from_bundled(&BUNDLE).unwrap());
     &VENDORED_TYPESHED_STUBS
 }
 
@@ -27,8 +42,52 @@ mod tests {
     use std::path::Path;
 
     use ruff_db::vendored::VendoredPath;
+    use ruff_python_ast::{PySourceType, PythonVersion};
+    use ruff_python_parser::{ParseOptions, parse_lexed_module, parse_unchecked};
 
     use super::*;
+
+    #[test]
+    fn bundled_tokens_match_lexer() {
+        assert!(!MODULES.is_empty());
+        for (name, module) in MODULES {
+            let archived = std::str::from_utf8(&TYPESHED_ZIP_BYTES[module.source.clone()]).unwrap();
+            let source = file_system()
+                .read_to_string(VendoredPath::new(name))
+                .unwrap();
+            assert_eq!(archived, source);
+            for version in PythonVersion::iter() {
+                let options = ParseOptions::from(PySourceType::Stub).with_target_version(version);
+                assert_eq!(
+                    parse_lexed_module(archived, options.clone(), &BUNDLE.lexicon, module),
+                    parse_unchecked(&source, options),
+                    "{name} on {version}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_index_uses_regular_lexer() {
+        let (_, module) = MODULES.iter().find(|(_, m)| m.tokens.len() > 4).unwrap();
+        let source = std::str::from_utf8(&TYPESHED_ZIP_BYTES[module.source.clone()]).unwrap();
+        let options = ParseOptions::from(PySourceType::Stub);
+        let expected = parse_unchecked(source, options.clone());
+        for tokens in [
+            0..0,
+            module.tokens.start..module.tokens.end - 1,
+            0..usize::MAX,
+        ] {
+            let incomplete = LexedModule {
+                source: module.source.clone(),
+                tokens,
+            };
+            assert_eq!(
+                parse_lexed_module(source, options.clone(), &BUNDLE.lexicon, &incomplete),
+                expected,
+            );
+        }
+    }
 
     #[test]
     fn typeshed_zip_created_at_build_time() {

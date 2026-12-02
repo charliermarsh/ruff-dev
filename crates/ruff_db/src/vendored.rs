@@ -4,6 +4,8 @@ use std::fmt::{self, Debug};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
+#[cfg(feature = "prelexed")]
+use ruff_python_parser::lexer::{LexedModule, Lexicon};
 use zip::result::{ZipError, ZipResult};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, read::ZipFile};
@@ -36,9 +38,41 @@ type Result<T> = io::Result<T>;
 #[derive(Clone)]
 pub struct VendoredFileSystem {
     inner: Arc<VendoredZipArchive>,
+    #[cfg(feature = "prelexed")]
+    lexed: Option<&'static BundledModules>,
+}
+
+#[cfg(feature = "prelexed")]
+/// Lexer output for the read-only stubs in a bundled ZIP.
+pub struct BundledModules {
+    pub archive: &'static [u8],
+    pub modules: &'static [(&'static str, LexedModule)],
+    pub lexicon: Lexicon,
 }
 
 impl VendoredFileSystem {
+    #[cfg(feature = "prelexed")]
+    pub fn from_bundled(modules: &'static BundledModules) -> Result<Self> {
+        let mut fs = Self::new_static(modules.archive)?;
+        fs.lexed = Some(modules);
+        Ok(fs)
+    }
+
+    #[cfg(feature = "prelexed")]
+    pub(crate) fn lexed_module(
+        &self,
+        path: &VendoredPath,
+    ) -> Option<(&'static str, &'static Lexicon, &'static LexedModule)> {
+        let bundle = self.lexed?;
+        let index = bundle
+            .modules
+            .binary_search_by_key(&path.as_str(), |(name, _)| *name)
+            .ok()?;
+        let module = &bundle.modules[index].1;
+        let source = std::str::from_utf8(&bundle.archive[module.source.clone()]).ok()?;
+        Some((source, &bundle.lexicon, module))
+    }
+
     pub fn new_static(raw_bytes: &'static [u8]) -> Result<Self> {
         Self::new_impl(ArchiveData::Static(raw_bytes))
     }
@@ -50,6 +84,8 @@ impl VendoredFileSystem {
     fn new_impl(data: ArchiveData) -> Result<Self> {
         Ok(Self {
             inner: Arc::new(VendoredZipArchive::new(data)?),
+            #[cfg(feature = "prelexed")]
+            lexed: None,
         })
     }
 

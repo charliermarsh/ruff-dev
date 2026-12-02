@@ -3,6 +3,8 @@ use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::Mode;
 use crate::error::LexicalError;
+#[cfg(feature = "prelexed")]
+use crate::lexer::Lexicon;
 use crate::lexer::{Lexer, LexerCheckpoint};
 use crate::string::InterpolatedStringKind;
 
@@ -12,10 +14,34 @@ pub(crate) struct TokenSource<'src> {
     /// The underlying source for the tokens.
     lexer: Lexer<'src>,
 
+    #[cfg(feature = "prelexed")]
+    /// The number of tokens already collected is also the position in this
+    /// raw stream, so rewinding a checkpoint needs no extra state.
+    lexed: Option<LexedTokens>,
+
     /// A vector containing all the tokens emitted by the lexer. This is returned when the parser
     /// is finished consuming all the tokens. Note that unlike the emitted tokens, this vector
     /// holds both the trivia and non-trivia tokens.
     tokens: Vec<Token>,
+}
+
+#[cfg(feature = "prelexed")]
+#[derive(Debug)]
+struct LexedTokens {
+    lexicon: &'static Lexicon,
+    indices: &'static [[u8; 2]],
+}
+
+#[cfg(feature = "prelexed")]
+impl LexedTokens {
+    fn lookahead(&self, current: usize) -> impl Iterator<Item = TokenKind> + '_ {
+        self.indices
+            .get(current + 1..)
+            .unwrap_or_default()
+            .iter()
+            .map(|&id| self.lexicon.shapes[usize::from(u16::from_le_bytes(id))].0)
+            .filter(|kind| !kind.is_trivia())
+    }
 }
 
 impl<'src> TokenSource<'src> {
@@ -23,6 +49,8 @@ impl<'src> TokenSource<'src> {
     fn new(lexer: Lexer<'src>, source: &str, start_offset: TextSize) -> Self {
         TokenSource {
             lexer,
+            #[cfg(feature = "prelexed")]
+            lexed: None,
             tokens: allocate_tokens_vec(&source[start_offset.to_usize()..]),
         }
     }
@@ -33,6 +61,29 @@ impl<'src> TokenSource<'src> {
         let mut source = TokenSource::new(lexer, source, start_offset);
 
         // Initialize the token source so that the current token is set correctly.
+        source.do_bump();
+        source
+    }
+
+    #[cfg(feature = "prelexed")]
+    pub(crate) fn from_lexicon(
+        source: &'src str,
+        lexicon: &'static Lexicon,
+        tokens: std::ops::Range<usize>,
+    ) -> Self {
+        let indices = lexicon.indices.get(tokens).unwrap_or_default();
+        // The parser only stops consuming the stream when it sees EOF. Discard
+        // an incomplete index before it can leave the current token stuck.
+        if !indices.last().is_some_and(|&id| {
+            lexicon.shapes[usize::from(u16::from_le_bytes(id))].0 == TokenKind::EndOfFile
+        }) {
+            return Self::from_source(source, Mode::Module, TextSize::default());
+        }
+        let mut source = Self {
+            lexer: Lexer::new(source, Mode::Module, TextSize::default()),
+            lexed: Some(LexedTokens { lexicon, indices }),
+            tokens: Vec::with_capacity(indices.len()),
+        };
         source.do_bump();
         source
     }
@@ -140,6 +191,13 @@ impl<'src> TokenSource<'src> {
     ///
     /// [`peek2`]: TokenSource::peek2
     pub(crate) fn peek(&mut self) -> TokenKind {
+        #[cfg(feature = "prelexed")]
+        if let Some(tokens) = &self.lexed {
+            return tokens
+                .lookahead(self.tokens.len())
+                .next()
+                .unwrap_or(TokenKind::EndOfFile);
+        }
         let checkpoint = self.lexer.checkpoint();
         let next = self.next_non_trivia_token();
         self.lexer.rewind(checkpoint);
@@ -152,6 +210,14 @@ impl<'src> TokenSource<'src> {
     ///
     /// [`peek`]: TokenSource::peek
     pub(crate) fn peek2(&mut self) -> (TokenKind, TokenKind) {
+        #[cfg(feature = "prelexed")]
+        if let Some(tokens) = &self.lexed {
+            let mut iter = tokens.lookahead(self.tokens.len());
+            return (
+                iter.next().unwrap_or(TokenKind::EndOfFile),
+                iter.next().unwrap_or(TokenKind::EndOfFile),
+            );
+        }
         let checkpoint = self.lexer.checkpoint();
         let first = self.next_non_trivia_token();
         let second = self.next_non_trivia_token();
@@ -172,7 +238,19 @@ impl<'src> TokenSource<'src> {
     /// token vector. It does add the trivia tokens to the token vector.
     fn do_bump(&mut self) {
         loop {
+            #[cfg(not(feature = "prelexed"))]
             let kind = self.lexer.next_token();
+            #[cfg(feature = "prelexed")]
+            let kind = if let Some(tokens) = &self.lexed {
+                let Some(&id) = tokens.indices.get(self.tokens.len()) else {
+                    // Consuming EOF leaves it as the current token.
+                    return;
+                };
+                self.lexer
+                    .load_token(tokens.lexicon.shapes[usize::from(u16::from_le_bytes(id))])
+            } else {
+                self.lexer.next_token()
+            };
             if kind.is_trivia() {
                 self.tokens
                     .push(Token::new(kind, self.current_range(), self.current_flags()));

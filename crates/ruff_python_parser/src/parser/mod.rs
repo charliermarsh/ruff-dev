@@ -129,6 +129,15 @@ impl<'src> Parser<'src> {
     ) -> Self {
         let tokens = TokenSource::from_source(source, options.mode, start_offset);
 
+        Self::with_tokens(source, start_offset, options, tokens)
+    }
+
+    pub(crate) fn with_tokens(
+        source: &'src str,
+        start_offset: TextSize,
+        options: ParseOptions,
+        tokens: TokenSource<'src>,
+    ) -> Self {
         // Standalone expressions (such as quoted annotations) never contain statements
         // and often don't need scratch storage for expression lists either.
         let (expr_capacity, stmt_capacity) = match options.mode {

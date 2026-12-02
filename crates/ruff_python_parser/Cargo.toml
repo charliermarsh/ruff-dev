@@ -49,6 +49,8 @@ name = "fixtures"
 harness = false
 
 [features]
+# Enable token replay for bundled typeshed stubs in ty.
+prelexed = []
 stacker = ["dep:stacker"]
 
 [lints]

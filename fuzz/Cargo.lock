@@ -2489,6 +2489,8 @@ version = "0.0.23"
 dependencies = [
  "path-slash",
  "ruff_db",
+ "ruff_python_ast",
+ "ruff_python_parser",
  "static_assertions",
  "walkdir",
  "zip",
