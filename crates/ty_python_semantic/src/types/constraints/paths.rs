@@ -291,6 +291,127 @@ impl PathAssignments {
         }
     }
 
+    /// A callback can produce a choice of factored upper bounds followed
+    /// by a mandatory conjunction of lower bounds for the same variable:
+    ///
+    /// `(T ≤ U or T ≤ V or ...) and A ≤ T and B ≤ T and ...`
+    ///
+    /// If every upper union already includes every lower bound, all range
+    /// constraints hold. Distinct `TypedDict`s stay separate in unions, so
+    /// the only rules between lowers would imply other mandatory lowers.
+    /// Keep the original assignments and visit order, but skip deriving
+    /// those redundant implications.
+    #[inline(never)]
+    pub(super) fn process_common_lower_bounds<'db>(
+        &mut self,
+        db: &'db dyn Db,
+        storage: &ConstraintSetStorage<'db>,
+        node: NodeId,
+        limits: &super::SolutionLimits<'_>,
+    ) {
+        if self.discovered.len() < 4 || self.independent_typevars.len() != 1 || node.is_terminal() {
+            return;
+        }
+        // A wide disjunction can repeat the same tail many times. Limit
+        // the total length of the slices we may search, even for callers
+        // without a traversal limit. Abandoning this optimization must
+        // leave the entire traversal budget for the original walk.
+        let mut comparisons = super::SolutionBudget::default().visits;
+        if let Some(traversal) = &limits.traversal {
+            comparisons = comparisons.min(traversal.remaining_visits);
+        }
+        if comparisons < self.discovered.len() {
+            return;
+        }
+
+        let first = storage.interior_node_data(node);
+        let tail = first.if_true;
+        if first.if_uncertain.is_terminal() || tail.is_terminal() {
+            return;
+        }
+        let Some(id) = storage
+            .interior_node_data(tail)
+            .constraint
+            .as_atomic(storage)
+        else {
+            return;
+        };
+        let ConcreteLower(first_bound) = storage.atomic_constraint_data(id) else {
+            return;
+        };
+        let variable = first_bound.typevar;
+        if variable.is_paramspec(db) {
+            return;
+        }
+
+        // Verify the complete diagram before marking any atom processed.
+        // All bounds are on the same independent variable, so none can
+        // introduce another variable through a substitution.
+        let mut next = node;
+        while !next.is_terminal() {
+            let choice = storage.interior_node_data(next);
+            if choice.if_false != super::ALWAYS_FALSE || choice.if_true != tail {
+                return;
+            }
+            let Some(id) = choice.constraint.as_atomic(storage) else {
+                return;
+            };
+            let ConcreteUpper(upper) = storage.atomic_constraint_data(id) else {
+                return;
+            };
+            let Some(union) = upper.bound.as_union() else {
+                return;
+            };
+            if upper.typevar != variable {
+                return;
+            }
+            let elements = union.elements(db);
+            let mut lower = tail;
+
+            while !lower.is_terminal() {
+                let Some(remaining) = comparisons.checked_sub(elements.len()) else {
+                    return;
+                };
+                comparisons = remaining;
+                let entry = storage.interior_node_data(lower);
+                if entry.if_false != super::ALWAYS_FALSE
+                    || entry.if_uncertain != super::ALWAYS_FALSE
+                {
+                    return;
+                }
+                let Some(id) = entry.constraint.as_atomic(storage) else {
+                    return;
+                };
+                let ConcreteLower(bound) = storage.atomic_constraint_data(id) else {
+                    return;
+                };
+                if bound.typevar != variable
+                    || !bound.bound.is_typed_dict()
+                    || bound.provenance != first_bound.provenance
+                    || !elements.contains(&bound.bound)
+                {
+                    return;
+                }
+                lower = entry.if_true;
+            }
+            if lower != super::ALWAYS_TRUE {
+                return;
+            }
+            next = choice.if_uncertain;
+        }
+        if next != super::ALWAYS_FALSE {
+            return;
+        }
+
+        // Upper bounds can still imply each other. Discover their rules
+        // as usual when the walker reaches the corresponding alternatives.
+        for (&id, processed) in &mut self.discovered {
+            if matches!(storage.atomic_constraint_data(id), ConcreteLower(_)) {
+                *processed = true;
+            }
+        }
+    }
+
     pub(super) fn discovered_constraints(&self) -> impl Iterator<Item = AtomicConstraintId> {
         self.discovered.keys().copied()
     }
