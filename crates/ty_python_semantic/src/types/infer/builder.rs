@@ -11566,8 +11566,11 @@ impl<'db, 'ast> TypeInferenceBuilder<'db, 'ast> {
         source_place: &SourcePlace,
         expr_ref: ast::ExprRef,
     ) -> (PlaceAndQualifiers<'db>, ConstraintKeys) {
-        let mode = if self.is_deferred() && self.in_string_annotation() {
-            PlaceLoadMode::StringAnnotation
+        let mode = if self.is_deferred()
+            && (self.in_string_annotation()
+                || (source_place.operand().is_none() && self.index.is_lexical_read(expr_ref)))
+        {
+            PlaceLoadMode::FromSyntax
         } else if self.is_deferred() {
             PlaceLoadMode::Deferred
         } else {

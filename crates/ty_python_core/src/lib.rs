@@ -360,6 +360,11 @@ pub struct NarrowingAliasPredicate<'db> {
 }
 
 impl<'db> SemanticIndex<'db> {
+    /// Whether this read resolves directly from syntax in a deferred stub expression.
+    pub fn is_lexical_read(&self, expr: ast::ExprRef) -> bool {
+        self.ast_ids.is_lexical_read(expr)
+    }
+
     /// Returns the recorded use of an expression, if it loads a tracked place.
     pub fn try_expression_use_id(
         &self,
@@ -2156,6 +2161,43 @@ class C[T]:
             panic!("should be a number literal")
         };
         assert_eq!(*num, 1);
+    }
+
+    #[test]
+    fn deferred_scope_range() {
+        let elements = "A, ".repeat(140);
+        let TestCase { db, file } = test_case(&format!(
+            "before\nx: tuple[{elements}B]\ny: tuple[A, make_type()]\nafter"
+        ));
+        let module = parsed_module(&db, program_file(&db, file).python_file(&db)).load(&db);
+        let body = &module.syntax().body;
+        let mut ids = crate::ast_ids::AstIdsBuilder::with_node_count(module.node_count());
+        let scope = FileScopeId::global();
+        let annotation = &body[1].as_ann_assign_stmt().unwrap().annotation;
+        assert!(ids.record_lexical_region([annotation.as_ref()], scope));
+        let other = &body[2].as_ann_assign_stmt().unwrap().annotation;
+        assert!(!ids.record_lexical_region([other.as_ref()], scope));
+
+        let ids = ids.finish();
+        let tuple = annotation
+            .as_subscript_expr()
+            .unwrap()
+            .slice
+            .as_tuple_expr()
+            .unwrap();
+        for name in &tuple.elts {
+            assert!(ids.is_lexical_read(name.into()));
+            assert_eq!(ids.expression_scope(name), Some(scope));
+        }
+        for expr in [
+            body[0].as_expr_stmt().unwrap().value.as_ref(),
+            body[1].as_ann_assign_stmt().unwrap().target.as_ref(),
+            other.as_subscript_expr().unwrap().value.as_ref(),
+            body[3].as_expr_stmt().unwrap().value.as_ref(),
+        ] {
+            assert!(!ids.is_lexical_read(expr.into()));
+            assert_eq!(ids.expression_scope(expr), None);
+        }
     }
 
     #[test]

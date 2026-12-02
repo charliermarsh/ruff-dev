@@ -336,10 +336,12 @@ fn referenced_name_definition<'db>(
 ) -> Option<Definition<'db>> {
     let index = semantic_index(db, file);
     let (scope, mode) = if let Some(scope) = string_annotation_scope {
-        (scope, PlaceLoadMode::StringAnnotation)
+        (scope, PlaceLoadMode::FromSyntax)
     } else {
         let expression = ast::ExprRef::Name(name);
-        let mode = if file.file(db).is_stub(db) {
+        let mode = if index.is_lexical_read(expression) {
+            PlaceLoadMode::FromSyntax
+        } else if file.file(db).is_stub(db) {
             PlaceLoadMode::Deferred
         } else {
             PlaceLoadMode::AtExpression(expression)

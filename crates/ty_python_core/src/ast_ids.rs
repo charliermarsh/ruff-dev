@@ -1,6 +1,6 @@
 use ruff_index::{IndexVec, newtype_index};
 use ruff_python_ast as ast;
-use ruff_python_ast::ExprRef;
+use ruff_python_ast::{ExprRef, HasNodeIndex};
 use rustc_hash::FxHashMap;
 
 use crate::Db;
@@ -55,11 +55,45 @@ pub(super) struct AstIdsBuilder<'db> {
     definitions: IndexVec<NodeDefinitionId, Definition<'db>>,
     star_import_definitions: FxHashMap<DefinitionNodeKey, Vec<Definition<'db>>>,
     root: Box<[NodeIds]>,
+    lexical_reads: Vec<u64>,
 }
 
 fn root_index(node: ast::NodeIndex) -> usize {
     node.as_u32()
         .expect("expected an indexed node from the root AST") as usize
+}
+
+/// Return the final nested expression only if the subtree cannot bind, branch,
+/// open a scope, or introduce a standalone inference region.
+fn lexical_end(mut expr: &ast::Expr) -> Option<&ast::Expr> {
+    loop {
+        expr = match expr {
+            ast::Expr::Name(_)
+            | ast::Expr::NoneLiteral(_)
+            | ast::Expr::EllipsisLiteral(_)
+            | ast::Expr::BooleanLiteral(_)
+            | ast::Expr::NumberLiteral(_)
+            | ast::Expr::StringLiteral(_) => return Some(expr),
+            ast::Expr::Attribute(node) => &node.value,
+            ast::Expr::Subscript(node) => {
+                lexical_end(&node.value)?;
+                &node.slice
+            }
+            ast::Expr::BinOp(node) if node.op == ast::Operator::BitOr => {
+                lexical_end(&node.left)?;
+                &node.right
+            }
+            ast::Expr::Tuple(ast::ExprTuple { elts, .. })
+            | ast::Expr::List(ast::ExprList { elts, .. }) => {
+                let mut end = expr;
+                for item in elts {
+                    end = lexical_end(item)?;
+                }
+                return Some(end);
+            }
+            _ => return None,
+        };
+    }
 }
 
 impl<'db> AstIdsBuilder<'db> {
@@ -106,11 +140,54 @@ impl<'db> AstIdsBuilder<'db> {
             definitions: IndexVec::new(),
             star_import_definitions: FxHashMap::default(),
             root: vec![NodeIds::default(); node_count].into_boxed_slice(),
+            lexical_reads: Vec::new(),
         }
     }
 
     fn entry(&mut self, node: ast::NodeIndex) -> &mut NodeIds {
         &mut self.root[root_index(node)]
+    }
+
+    /// Expression indices are in preorder. Within a subtree with no new
+    /// scopes it suffices to record the endpoints for `ScopeRange::record`.
+    /// Only commit the range after validating the entire expression.
+    pub(super) fn record_lexical_region<'ast>(
+        &mut self,
+        expressions: impl IntoIterator<Item = &'ast ast::Expr>,
+        scope: FileScopeId,
+    ) -> bool {
+        let mut expressions = expressions.into_iter();
+        let Some(expr) = expressions.next() else {
+            return true;
+        };
+        let Some(mut last) = lexical_end(expr) else {
+            return false;
+        };
+        for next in expressions {
+            let Some(end) = lexical_end(next) else {
+                return false;
+            };
+            last = end;
+        }
+        let start = root_index(expr.node_index().load());
+        let end = root_index(last.node_index().load());
+        self.root[start].scope = Some(scope);
+        self.root[end].scope = Some(scope);
+        let first_page = start / NODES_PER_PAGE;
+        let last_page = end / NODES_PER_PAGE;
+        if self.lexical_reads.len() <= last_page {
+            self.lexical_reads.resize(last_page + 1, 0);
+        }
+        let first = u64::MAX << (start % NODES_PER_PAGE);
+        let last = u64::MAX >> (NODES_PER_PAGE - 1 - end % NODES_PER_PAGE);
+        if first_page == last_page {
+            self.lexical_reads[first_page] |= first & last;
+        } else {
+            self.lexical_reads[first_page] |= first;
+            self.lexical_reads[first_page + 1..last_page].fill(u64::MAX);
+            self.lexical_reads[last_page] |= last;
+        }
+        true
     }
 
     pub(super) fn record_expression(&mut self, expr: &impl HasTrackedScope, scope: FileScopeId) {
@@ -210,6 +287,7 @@ impl<'db> AstIdsBuilder<'db> {
             });
         }
         AstIds {
+            lexical_reads: self.lexical_reads.into_boxed_slice(),
             pages: pages.into_boxed_slice(),
             definitions: definitions.into_boxed_slice(),
             non_single_star_imports: FrozenMap::from_entries(non_single_star_imports),
@@ -267,6 +345,7 @@ impl ScopeRange {
 #[derive(Debug, get_size2::GetSize, salsa::SalsaValue)]
 pub(crate) struct AstIds<'db> {
     pages: Box<[NodePage]>,
+    lexical_reads: Box<[u64]>,
     definitions: Box<[Definition<'db>]>,
     /// Wildcard imports that bind zero or multiple names.
     non_single_star_imports: FrozenMap<DefinitionNodeKey, Box<[Definition<'db>]>>,
@@ -300,6 +379,18 @@ impl<'db> AstIds<'db> {
         self.definition(key)
             .map(std::slice::from_ref)
             .or_else(|| self.non_single_star_imports.get(&key).map(AsRef::as_ref))
+    }
+
+    pub(super) fn is_lexical_read(&self, expr: ExprRef) -> bool {
+        let Some(node) = ExpressionNodeKey::from(expr).index().as_u32() else {
+            return false;
+        };
+        let node = node as usize;
+        let page = node / NODES_PER_PAGE;
+        self.lexical_reads.get(page).is_some_and(|mask| {
+            let bit = 1 << (node % NODES_PER_PAGE);
+            mask & bit != 0
+        })
     }
 
     fn use_index(&self, node: ast::NodeIndex) -> Option<usize> {

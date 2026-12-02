@@ -18,6 +18,7 @@ use ruff_db::testing::{
 use ruff_python_ast::PythonVersion;
 use salsa::Database as _;
 use salsa::plumbing::AsId;
+use ty_python_core::ast_ids::HasScopedUseId as _;
 use ty_python_core::definition::Definition;
 use ty_python_core::program::Program;
 use ty_python_core::scope::FileScopeId;
@@ -93,6 +94,156 @@ fn assert_revealed_type(db: &TestDb, filename: &str, expected: &str) {
             .and_then(|annotation| annotation.get_message()),
         Some(expected.as_str())
     );
+}
+
+#[test]
+fn frozen_files_preserve_annotation_only_symbols() {
+    let db = setup_db();
+    db.files().freeze();
+    let builtins = crate::place::builtins_module_scope(&db, &db.program_environment()).unwrap();
+    let model = crate::SemanticModel::new(&db, builtins.program_file(&db));
+    let colorsys = model.resolve_module(Some("colorsys"), 0).unwrap();
+    let definitions = model
+        .definitions_for_module_global(colorsys, "tuple")
+        .unwrap();
+    assert!(definitions.definitions().is_empty());
+
+    let file = program_file(&db, colorsys.file(&db).unwrap());
+    let module = parsed_module(&db, file.python_file(&db)).load(&db);
+    let function = module
+        .suite()
+        .iter()
+        .find_map(ast::Stmt::as_function_def_stmt)
+        .unwrap();
+    let tuple = function
+        .returns
+        .as_deref()
+        .unwrap()
+        .as_subscript_expr()
+        .unwrap()
+        .value
+        .as_name_expr()
+        .unwrap();
+    assert_eq!(tuple.id.as_str(), "tuple");
+    let index = semantic_index(&db, file);
+    assert_eq!(
+        index.try_expression_use_id(tuple.into()),
+        Some(tuple.scoped_use_id(&db, file))
+    );
+}
+
+#[test]
+fn bundled_class_base_resolution() {
+    for frozen in [false, true] {
+        let db = TestDbBuilder::new().for_cli_diagnostics().build().unwrap();
+        if frozen {
+            db.files().freeze();
+        }
+        let builtins = crate::place::builtins_module_scope(&db, &db.program_environment()).unwrap();
+        let file = builtins.program_file(&db);
+        let module = parsed_module(&db, file.python_file(&db)).load(&db);
+        let class = module
+            .suite()
+            .iter()
+            .filter_map(ast::Stmt::as_class_def_stmt)
+            .find(|class| class.name.as_str() == "bool")
+            .unwrap();
+        let base = class.bases()[0].as_name_expr().unwrap();
+        let index = semantic_index(&db, file);
+        assert_eq!(index.is_lexical_read(base.into()), frozen);
+        assert_eq!(index.try_expression_use_id(base.into()).is_none(), frozen);
+        let model = crate::SemanticModel::new(&db, file);
+        let bindings = model.reaching_definitions(base).unwrap();
+        assert!(bindings.identifies_all_bindings());
+        assert_eq!(bindings.definitions().len(), 1);
+    }
+}
+
+#[test]
+fn frozen_bundled_variadic_method_with_keyword_only_parameters() {
+    let check = |diagnostics_only: bool| {
+        let builder = TestDbBuilder::new().with_file(
+            "/src/main.py",
+            r#"
+AttributeError(1, "message", name="value", obj=object())
+AttributeError("message", name=42)
+AttributeError("message", unexpected=True)
+"#,
+        );
+        let db = if diagnostics_only {
+            builder.for_cli_diagnostics()
+        } else {
+            builder
+        }
+        .build()
+        .unwrap();
+        db.files().freeze();
+
+        // Ensure the comparison actually exercises the optimized signature.
+        let builtins = crate::place::builtins_module_scope(&db, &db.program_environment()).unwrap();
+        let file = builtins.program_file(&db);
+        let module = parsed_module(&db, file.python_file(&db)).load(&db);
+        let class = module
+            .suite()
+            .iter()
+            .filter_map(ast::Stmt::as_class_def_stmt)
+            .find(|class| class.name.as_str() == "AttributeError")
+            .unwrap();
+        let init = class
+            .body
+            .iter()
+            .filter_map(ast::Stmt::as_function_def_stmt)
+            .find(|function| function.name.as_str() == "__init__")
+            .unwrap();
+        let parameters = &init.parameters;
+        let index = semantic_index(&db, file);
+        assert_eq!(parameters.kwonlyargs.len(), 2);
+        let args = parameters.vararg.as_deref().unwrap();
+        for annotation in [
+            args.annotation().unwrap(),
+            parameters.kwonlyargs[0].annotation().unwrap(),
+            parameters.kwonlyargs[1].annotation().unwrap(),
+        ] {
+            assert_eq!(index.is_lexical_read(annotation.into()), diagnostics_only);
+        }
+
+        let main = system_path_to_file(&db, "/src/main.py").unwrap();
+        let diagnostics = check_types(&db, program_file(&db, main));
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:#?}");
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.id(),
+                    diagnostic.headline_message().to_owned(),
+                    diagnostic.primary_span().unwrap().range().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(check(false), check(true));
+}
+
+#[test]
+fn imported_annotation_follows_base_edits() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_file(
+        "src/main.py",
+        "from typing import reveal_type\nfrom api import C\nreveal_type(C().get())",
+    )?;
+    for (name, expected) in [
+        ("str", "list[str]"),
+        ("bytes", "list[bytes]"),
+        ("str", "list[str]"),
+    ] {
+        db.write_file(
+            "src/api.pyi",
+            format!("class C:\n    def get(self, x: T | None = ...) -> list[T]: ...\nT = {name}"),
+        )?;
+        assert_revealed_type(&db, "src/main.py", expected);
+    }
+    Ok(())
 }
 
 #[test]

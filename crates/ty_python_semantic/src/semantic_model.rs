@@ -472,9 +472,10 @@ impl<'db> SemanticModel<'db> {
         let index = semantic_index(self.db, self.file);
         let expression = ast::ExprRef::Name(name);
 
-        // Require an expression use ID to exclude plain stores. Names in parsed string annotations
-        // have no use IDs, so check them after inference instead.
-        if self.in_string_annotation_expr.is_none() {
+        // Plain stores have no use IDs. Neither do reads resolved directly from syntax.
+        let from_syntax =
+            self.in_string_annotation_expr.is_some() || index.is_lexical_read(expression);
+        if !from_syntax {
             index.try_expression_use_id(expression)?;
         }
 
@@ -488,8 +489,8 @@ impl<'db> SemanticModel<'db> {
             scope_inference.try_expression_type(expression)?;
         }
 
-        let mode = if self.in_string_annotation_expr.is_some() {
-            PlaceLoadMode::StringAnnotation
+        let mode = if from_syntax {
+            PlaceLoadMode::FromSyntax
         } else if scope_inference.is_deferred_name_load(name) {
             PlaceLoadMode::Deferred
         } else {

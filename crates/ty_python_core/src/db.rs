@@ -7,6 +7,14 @@ use crate::program::{Program, ProgramSettings};
 /// Database giving access to semantic information about a Python program.
 #[salsa::db]
 pub trait Db: ModuleResolverDb {
+    /// Whether this database is exclusively for one-shot CLI diagnostics.
+    /// Such databases can omit use IDs for deferred reads in bundled stubs.
+    /// Leave this disabled for all semantic API clients, including frozen ones.
+    /// This property must be constant for the lifetime of the database.
+    fn diagnostics_only(&self) -> bool {
+        false
+    }
+
     /// Returns `true` if the file should be checked.
     fn should_check_file(&self, file: File) -> bool;
 }

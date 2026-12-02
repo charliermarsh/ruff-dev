@@ -300,12 +300,12 @@ pub(crate) enum PlaceLoadMode<'ast> {
     ///
     /// For example, `Model` in `item: Model` can resolve to a class defined later in the scope.
     Deferred,
-    /// Resolve reachable bindings in a parsed string annotation.
+    /// Resolve reachable bindings in a parsed string annotation or a lexical stub read.
     ///
     /// A caller uses this mode for a name such as `Model` after parsing `item: "Model"`. The
     /// parsed expression is not part of the original semantic index, so it may not have its own
     /// place-table entry.
-    StringAnnotation,
+    FromSyntax,
 }
 
 /// Exposes an iterator over [`PlaceLoadResolutionStep`] that resolve the value for a place load.
@@ -1258,14 +1258,14 @@ impl<'db> PlaceLoadResolutionContext<'db, '_> {
                 use_def.bindings_at_snapshot(snapshot),
                 Some((scope, ConstraintKey::Snapshot(snapshot))),
             )),
-            PlaceLoadMode::Deferred | PlaceLoadMode::StringAnnotation => {
+            PlaceLoadMode::Deferred | PlaceLoadMode::FromSyntax => {
                 let source = self
                     .local_operand
                     .map(|op| op.place)
                     .or_else(|| table.place_id(place_expr))
                     .map(|id| use_def.reachable_bindings(id));
                 assert!(
-                    source.is_some() || matches!(self.mode, PlaceLoadMode::StringAnnotation),
+                    source.is_some() || matches!(self.mode, PlaceLoadMode::FromSyntax),
                     "Expected the place table to create a place for every valid PlaceExpr node"
                 );
                 source.map(|source| (source, None))
@@ -1303,7 +1303,7 @@ impl<'db> PlaceLoadResolutionContext<'db, '_> {
                 .parents(place_expr)
                 .filter_map(|prefix_id| match self.mode {
                     PlaceLoadMode::AtNameSnapshot(_) => None,
-                    PlaceLoadMode::Deferred | PlaceLoadMode::StringAnnotation => {
+                    PlaceLoadMode::Deferred | PlaceLoadMode::FromSyntax => {
                         Some(PlaceExprPrefixLoad::AllReachable(prefix_id))
                     }
                     PlaceLoadMode::AtExpression(mut prefix_expr_ref) => {

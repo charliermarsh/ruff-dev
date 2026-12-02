@@ -1076,12 +1076,24 @@ enum ScopeMap<'db> {
 }
 
 impl<'db> UseDefMaps<'db> {
-    pub(super) fn push(&mut self, kind: ScopeKind) {
+    /// Move the current leaf out of the shared slot before appending its first child.
+    fn promote_parent(&mut self) {
         if let Some(parent) = self.leaf.take() {
             let scope = self.scopes.last_mut().expect("expected a parent scope");
             debug_assert!(matches!(scope, ScopeMap::Leaf));
             *scope = ScopeMap::Building(Box::new(parent));
         }
+    }
+
+    /// Record a stub function whose body needs no control-flow analysis.
+    pub(super) fn push_declaration(&mut self, parameters: Vec<StubParameter<'db>>) {
+        self.promote_parent();
+        let map = self.interner.finish_declaration(parameters);
+        self.scopes.push(ScopeMap::Finished(map));
+    }
+
+    pub(super) fn push(&mut self, kind: ScopeKind) {
+        self.promote_parent();
         self.scopes.push(ScopeMap::Leaf);
         self.leaf = Some(UseDefMapBuilder::new(kind));
     }
@@ -1143,6 +1155,25 @@ impl std::ops::IndexMut<FileScopeId> for UseDefMaps<'_> {
 }
 
 impl UseDefMapInterner {
+    /// A declaration has no control flow or non-default range information.
+    fn finish_declaration<'db>(
+        &mut self,
+        parameters: Vec<StubParameter<'db>>,
+    ) -> Arc<UseDefMap<'db>> {
+        if let Some(layout) = StubParameterLayout::key(&parameters)
+            .as_ref()
+            .and_then(|shape| self.stub_layouts.get(shape))
+        {
+            return Arc::new(layout.instantiate(
+                parameters,
+                ScopeReachability::new(Vec::new(), ScopedReachabilityConstraintId::ALWAYS_TRUE),
+            ));
+        }
+        let mut builder = UseDefMapBuilder::new(ScopeKind::Function);
+        builder.stub_parameters = Some(parameters);
+        self.finish(builder)
+    }
+
     /// Reuses the layout of an earlier stub in this file when the same parameter positions
     /// have annotations. The first occurrence and signatures with duplicate names build
     /// their binding and declaration tables from the individual parameters.
