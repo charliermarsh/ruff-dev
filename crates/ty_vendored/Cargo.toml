@@ -11,11 +11,15 @@ repository = { workspace = true }
 license = { workspace = true }
 
 [dependencies]
-ruff_db = { workspace = true }
+ruff_python_ast = { workspace = true }
+ruff_python_parser = { workspace = true }
+ruff_db = { workspace = true, features = ["prelexed"] }
 static_assertions = { workspace = true }
 zip = { workspace = true }
 
 [build-dependencies]
+ruff_python_ast = { workspace = true }
+ruff_python_parser = { workspace = true }
 path-slash = { workspace = true }
 walkdir = { workspace = true }
 zip = { workspace = true }

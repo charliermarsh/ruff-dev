@@ -33,6 +33,25 @@ mod keywords;
 
 const BOM: char = '\u{feff}';
 
+#[cfg(feature = "prelexed")]
+/// Raw module tokens generated together with the bundled stub source. Unlike parsed
+/// tokens these retain soft keywords, which the parser resolves in context.
+#[derive(Debug)]
+pub struct LexedModule {
+    /// Offsets in the uncompressed archive and the token index, respectively.
+    pub source: std::ops::Range<usize>,
+    pub tokens: std::ops::Range<usize>,
+}
+
+#[cfg(feature = "prelexed")]
+/// A shared table of token shapes and one little-endian index per token.
+/// Each pair of lengths records the gap before the token and the token length.
+#[derive(Debug)]
+pub struct Lexicon {
+    pub shapes: &'static [(TokenKind, TokenFlags, u32, u32)],
+    pub indices: &'static [[u8; 2]],
+}
+
 /// A lexer for Python source code.
 #[derive(Debug)]
 pub struct Lexer<'src> {
@@ -138,6 +157,24 @@ impl<'src> Lexer<'src> {
         self.current_range = error.location();
         self.errors.push(error);
         TokenKind::Unknown
+    }
+
+    #[cfg(feature = "prelexed")]
+    /// Update the current kind, flags and range for pre-lexed input. The cursor,
+    /// nesting and interpolation state stay at their initial values. This works
+    /// only for syntax-checked modules where recovery never changes a token.
+    /// Checkpoints still save the current token and token count for backtracking.
+    pub(crate) fn load_token(
+        &mut self,
+        (kind, flags, gap, len): (TokenKind, TokenFlags, u32, u32),
+    ) -> TokenKind {
+        self.current_kind = kind;
+        self.current_range = TextRange::at(
+            self.current_range.end() + TextSize::new(gap),
+            TextSize::new(len),
+        );
+        self.current_flags = flags;
+        kind
     }
 
     /// Lex the next token.

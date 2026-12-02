@@ -47,6 +47,18 @@ pub(super) fn disable_eviction(db: &mut dyn Db) {
 }
 
 fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) -> Parsed<ModModule> {
+    let ty = file.source_type(db);
+    let options = ParseOptions::from(ty).with_target_version(target_version);
+    #[cfg(feature = "prelexed")]
+    if let Some(path) = file.path(db).as_vendored_path()
+        && file.source_text_override(db).is_none()
+        && let Some((source, lexicon, module)) = db.vendored().lexed_module(path)
+    {
+        return ruff_python_parser::parse_lexed_module(source, options, lexicon, module)
+            .try_into_module()
+            .expect("a bundled stub is a module");
+    }
+
     // A bundled stub's AST is often enough for type inference. Only cache its decompressed
     // source if a caller asks for the text itself.
     let source = if file.path(db).is_vendored_path() {
@@ -54,9 +66,6 @@ fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) ->
     } else {
         source_text(db, file)
     };
-    let ty = file.source_type(db);
-
-    let options = ParseOptions::from(ty).with_target_version(target_version);
 
     // Notebooks parse each cell as an independent module so a syntax error confined to one cell is
     // surfaced instead of being masked by a later cell's content. Regular files take the existing
