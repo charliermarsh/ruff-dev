@@ -1236,7 +1236,8 @@ impl<'db> UnionBuilder<'db> {
     /// Dynamic types remain alongside non-`object` nominal instances: assignability to `Any`
     /// does not make a union element redundant. `object` is excluded because it subsumes every
     /// other type.
-    fn is_incomparable_for_union(db: &'db dyn Db, left: Type<'db>, right: Type<'db>) -> bool {
+    fn is_incomparable_for_union(&self, left: Type<'db>, right: Type<'db>) -> bool {
+        let db = self.db;
         match (left, right) {
             // Unmaterialized markers survive redundancy checks and are their own
             // negations. Materialized markers can act like `object` or `Never`.
@@ -1284,14 +1285,28 @@ impl<'db> UnionBuilder<'db> {
             {
                 true
             }
-            (Type::BoundMethod(left), Type::BoundMethod(right))
-                if let (Type::LiteralValue(left), Type::LiteralValue(right)) =
-                    (left.self_instance(db), right.self_instance(db))
-                    && !left.is_literal_string()
-                    && !right.is_literal_string()
-                    && left.kind() != right.kind() =>
-            {
-                true
+            (Type::BoundMethod(left), Type::BoundMethod(right)) => {
+                match (left.self_instance(db), right.self_instance(db)) {
+                    (Type::LiteralValue(left), Type::LiteralValue(right)) => {
+                        !left.is_literal_string()
+                            && !right.is_literal_string()
+                            && left.kind() != right.kind()
+                    }
+                    // Each method on a wide TypedDict union would repeat the same
+                    // structural comparisons. The captured receiver is covariant
+                    // through `__self__`, so we can reuse the ordinary receiver
+                    // queries to reject both directions. A positive result still
+                    // needs the full method comparison, including its signature.
+                    (left @ Type::TypedDict(_), right @ Type::TypedDict(_))
+                        if !self.cycle_recovery
+                            && self.unpack_aliases
+                            && self.elements.len() >= super::WIDE_UNION =>
+                    {
+                        !left.is_redundant_with(db, &self.env, right)
+                            && !right.is_redundant_with(db, &self.env, left)
+                    }
+                    _ => false,
+                }
             }
             _ => false,
         }
@@ -1359,7 +1374,7 @@ impl<'db> UnionBuilder<'db> {
                 return;
             }
 
-            if Self::is_incomparable_for_union(db, ty, element_type) {
+            if self.is_incomparable_for_union(ty, element_type) {
                 continue;
             }
 

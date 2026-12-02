@@ -1265,6 +1265,54 @@ fn first_public_binding<'db>(db: &'db TestDb, file: File, name: &str) -> Definit
 }
 
 #[test]
+fn bound_methods_follow_changes_to_mutable_literal_fields() -> anyhow::Result<()> {
+    let mut db = setup_db();
+    db.write_file(
+        "/src/main.py",
+        r#"from models import A, B, C, D, E, F, G, H, I
+
+def capture(value: A | B | C | D | E | F | G | H | I):
+    method = value.copy
+"#,
+    )?;
+
+    // H and I share one possible value. They can only share a method when
+    // their writable fields accept exactly the same values, in either order.
+    for (annotation, count) in [
+        ("Literal['i', 'common']", 9),
+        ("Literal['h', 'common']", 8),
+        ("Literal['common', 'h']", 8),
+        ("Literal['common']", 9),
+        ("Literal['i', 'common']", 9),
+    ] {
+        db.write_file(
+            "/src/models.py",
+            format!(
+                r#"from typing import Literal, TypedDict
+
+class A(TypedDict, total=False): label: Literal['a']
+class B(TypedDict, total=False): label: Literal['b']
+class C(TypedDict, total=False): label: Literal['c']
+class D(TypedDict, total=False): label: Literal['d']
+class E(TypedDict, total=False): label: Literal['e']
+class F(TypedDict, total=False): label: Literal['f']
+class G(TypedDict, total=False): label: Literal['g']
+class H(TypedDict, total=False): label: Literal['h', 'common']
+class I(TypedDict, total=False): label: {annotation}
+"#,
+            ),
+        )?;
+        let method = get_symbol(&db, "/src/main.py", &["capture"], "method").expect_type();
+        assert_eq!(
+            method.as_union().unwrap().elements(&db).len(),
+            count,
+            "{annotation}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn star_import_infers_unused_bindings_on_demand() -> anyhow::Result<()> {
     let mut db = setup_db();
     db.write_files([
