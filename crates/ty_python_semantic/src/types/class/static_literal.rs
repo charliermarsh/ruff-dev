@@ -3399,6 +3399,12 @@ impl<'db> StaticClassLiteral<'db> {
             return None;
         }
 
+        // Enum metaclasses unwrap `nonmember(value)`, so the class attribute
+        // can have a different type from the field declaration.
+        if is_enum_class_by_inheritance(db, env, self) {
+            return None;
+        }
+
         let ty = direct_field_annotation(db, definition)?;
         if ty.is_instance_of(db, KnownClass::KwOnly)
             || !ty.class_member(db, env, "__get__").place.is_undefined()

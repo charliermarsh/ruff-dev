@@ -2980,3 +2980,36 @@ fn direct_dataclass_read_after_descriptor_edit() -> anyhow::Result<()> {
     assert_revealed_type(&db, "src/main.py", "int");
     Ok(())
 }
+
+#[test]
+fn dataclass_transform_preserves_enum_nonmember_lookup() -> anyhow::Result<()> {
+    let mut db = TestDbBuilder::new()
+        .with_python_version(PythonVersion::PY312)
+        .build()?;
+    db.write_dedented(
+        "src/main.py",
+        r#"
+        from enum import Enum, EnumType, nonmember
+        from typing import dataclass_transform
+
+        class CallableWrapper(nonmember):
+            value: int
+            def __call__(self) -> int: return 1
+
+        @dataclass_transform()
+        class Meta(EnumType): pass
+
+        class Color(Enum, metaclass=Meta):
+            RED = 1
+            item: CallableWrapper = CallableWrapper(1)
+
+        Color.RED.item()
+        "#,
+    )?;
+    assert_file_diagnostics(
+        &db,
+        "src/main.py",
+        &["Object of type `int` is not callable"],
+    );
+    Ok(())
+}
