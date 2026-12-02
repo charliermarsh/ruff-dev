@@ -2882,3 +2882,101 @@ fn call_type_doesnt_rerun_when_only_callee_changed() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn dataclass_field_with_dynamic_base_and_metaclass_member() -> anyhow::Result<()> {
+    let mut db = TestDbBuilder::new().build()?;
+    db.write_dedented(
+        "src/main.py",
+        r#"
+        from dataclasses import dataclass
+        from typing import Any, reveal_type
+
+        Base: Any = object
+
+        class Meta(type):
+            item: int
+
+        class Parent(Base, metaclass=Meta): ...
+
+        @dataclass
+        class Record(Parent):
+            item: int = 1
+
+        def read(record: Record):
+            reveal_type(record.item)
+        "#,
+    )?;
+    assert_revealed_type(&db, "src/main.py", "Any");
+    Ok(())
+}
+
+#[test]
+fn direct_dataclass_read_after_descriptor_edit() -> anyhow::Result<()> {
+    let mut db = TestDbBuilder::new().build()?;
+    db.write_dedented(
+        "src/model.py",
+        r#"
+        from dataclasses import dataclass, field
+        from provider import Value
+
+        @dataclass
+        class Record:
+            item: Value = field(default_factory=Value)
+        "#,
+    )?;
+    db.write_dedented(
+        "src/main.py",
+        r#"
+        from typing import reveal_type
+        from model import Record
+        def read(record: Record):
+            reveal_type(record.item)
+        "#,
+    )?;
+    db.write_file("src/provider.py", "class Value: pass")?;
+    assert_revealed_type(&db, "src/main.py", "Value");
+    db.write_dedented(
+        "src/provider.py",
+        r#"
+        class Value:
+            def __get__(self, instance: object, owner: type) -> bytes:
+                return b""
+        "#,
+    )?;
+    assert_revealed_type(&db, "src/main.py", "bytes");
+    db.write_file("src/provider.py", "class Value: pass")?;
+    assert_revealed_type(&db, "src/main.py", "Value");
+
+    db.write_dedented(
+        "src/model.py",
+        r#"
+        from dataclasses import dataclass
+        from typing import Optional
+        from provider import Value
+
+        @dataclass
+        class Record:
+            item: Optional[Value] = None
+        "#,
+    )?;
+    assert_revealed_type(&db, "src/main.py", "Value | None");
+    db.write_file("src/provider.py", "class Payload: pass\nValue = Payload")?;
+    assert_revealed_type(&db, "src/main.py", "Payload | None");
+    db.write_file("src/provider.py", "class Value: pass")?;
+    assert_revealed_type(&db, "src/main.py", "Value | None");
+
+    db.write_dedented(
+        "src/model.py",
+        r#"
+        from dataclasses import dataclass
+
+        @dataclass
+        class Record:
+            item: int = 1
+            item = 2
+        "#,
+    )?;
+    assert_revealed_type(&db, "src/main.py", "int");
+    Ok(())
+}

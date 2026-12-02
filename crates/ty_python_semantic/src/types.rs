@@ -200,6 +200,11 @@ mod property_tests;
 mod subscript;
 
 pub fn check_types(db: &dyn Db, file: ProgramFile<'_>) -> Vec<Diagnostic> {
+    // Share the extra stack space across all scopes in this file.
+    infer::with_inference_stack(|| check_types_impl(db, file))
+}
+
+fn check_types_impl(db: &dyn Db, file: ProgramFile<'_>) -> Vec<Diagnostic> {
     let source_file = file.file(db);
     let _span = tracing::trace_span!("check_types", ?source_file).entered();
     tracing::debug!("Checking file '{path}'", path = source_file.path(db));
@@ -6382,16 +6387,33 @@ impl<'db> Type<'db> {
                     return Place::bound(member).into();
                 }
 
-                let fallback = this.instance_member(db, env, name_str);
-
-                let result = Type::invoke_descriptor_protocol(
-                    db,
-                    env,
-                    key,
-                    receiver,
-                    fallback.into(),
-                    InstanceFallbackShadowsNonDataDescriptor::No,
-                );
+                let result = if let Type::NominalInstance(instance) = this
+                    && this == receiver
+                    && key.policy(db).is_empty()
+                    && !name_str.starts_with("__")
+                    && let Some((class, None)) = instance.class(db, env).static_class_literal(db)
+                    && let Some(field) = class.direct_field_read(db, env, name_str)
+                {
+                    // Both lookups stop at the receiver itself with the same declaration.
+                    Type::resolve_descriptor_access(
+                        db,
+                        env,
+                        field,
+                        receiver,
+                        field.into(),
+                        InstanceFallbackShadowsNonDataDescriptor::No,
+                    )
+                } else {
+                    let fallback = this.instance_member(db, env, name_str);
+                    Type::invoke_descriptor_protocol(
+                        db,
+                        env,
+                        key,
+                        receiver,
+                        fallback.into(),
+                        InstanceFallbackShadowsNonDataDescriptor::No,
+                    )
+                };
 
                 if result
                     .unwrap_or_else(|error| error.fallback_member(db))
