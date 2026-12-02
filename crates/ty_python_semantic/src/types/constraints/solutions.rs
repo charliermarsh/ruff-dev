@@ -244,14 +244,19 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             && path.assignments.is_empty()
             && self.explored_nodes.is_empty()
             && let Some(validations) = validations
-            && let Some(limits) = &self.limits.traversal
-            && let Some((visits, bounds_per_path)) =
-                self.binary_lower_bound_visits(db, env, storage, node, validations, limits)
         {
-            let Some(extra_visits) = limits.remaining_visits.checked_sub(visits) else {
-                return ControlFlow::Break(ProjectionError::TraversalBudgetExceeded);
-            };
-            self.remaining_failed_paths = Some(extra_visits / bounds_per_path);
+            if validations.upper_bounds.is_empty() && validations.constrained.is_empty() {
+                path.process_common_lower_bounds(db, storage, node, &self.limits);
+            }
+            if let Some(limits) = &self.limits.traversal
+                && let Some((visits, bounds_per_path)) =
+                    self.binary_lower_bound_visits(db, env, storage, node, validations, limits)
+            {
+                let Some(extra_visits) = limits.remaining_visits.checked_sub(visits) else {
+                    return ControlFlow::Break(ProjectionError::TraversalBudgetExceeded);
+                };
+                self.remaining_failed_paths = Some(extra_visits / bounds_per_path);
+            }
         }
         self.visit_node_inner(db, env, storage, path, polarity, node, validations)
     }

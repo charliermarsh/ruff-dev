@@ -6724,6 +6724,172 @@ mod tests {
     }
 
     #[test]
+    fn common_typed_dict_lower_bounds_preserve_solutions() -> anyhow::Result<()> {
+        let mut db = setup_db();
+        db.write_dedented(
+            "/src/a.py",
+            r#"
+from typing import TypedDict
+
+class A(TypedDict):
+    x: int
+
+class B(A):
+    y: int
+
+class C(TypedDict):
+    z: str
+"#,
+        )?;
+        let db = &db;
+        let env = db.program_environment();
+        let file = ProgramFile::new(db, system_path_to_file(db, "/src/a.py")?, env.program(db));
+        let instance = |name| {
+            global_symbol(db, file, name)
+                .place
+                .expect_type()
+                .to_instance_approximation(db, &env)
+                .ok_or_else(|| anyhow::anyhow!("expected class {name}"))
+        };
+        let a = instance("A")?;
+        let b = instance("B")?;
+        let c = instance("C")?;
+        assert!(b.is_typed_dict() && b.is_subtype_of(db, &env, a));
+        let t = create_typevar(db, "T");
+        let inferable = TypeVarSet::from_typevars(db, [t]);
+        let abc = UnionType::from_elements(db, &env, [a, b, c]);
+        let wide = UnionType::from_elements(db, &env, [abc, KnownClass::Int.to_instance(db, &env)]);
+
+        // Exercise both source orders for A and B. Reverse the allocation
+        // order separately so the mandatory lowers can be either a shared
+        // suffix or a prefix. Finally, force a branch to reject C.
+        for (lower, first, allocate_lowers_first) in [
+            ([a, b, c], wide, true),
+            ([c, b, a], wide, true),
+            ([a, b, c], wide, false),
+            ([c, b, a], wide, false),
+            ([b, a, c], UnionType::from_elements(db, &env, [a, b]), true),
+        ] {
+            let builder = ConstraintSetBuilder::new();
+            let build = builder.unlimited();
+            let upper =
+                |bound| create_constraint_set_with_bounds(db, &env, build, t, None, Some(bound));
+            let choices = || {
+                let pair = upper(first).or(db, build, || upper(abc));
+                // Exercise three factored alternatives in the reversed case.
+                if lower[0] == c {
+                    pair.or(db, build, || {
+                        upper(UnionType::from_elements(
+                            db,
+                            &env,
+                            [abc, KnownClass::Str.to_instance(db, &env)],
+                        ))
+                    })
+                } else {
+                    pair
+                }
+            };
+            let mandatory = || {
+                create_constraint_set_with_bounds(
+                    db,
+                    &env,
+                    build,
+                    t,
+                    Some(UnionType::from_elements(db, &env, lower)),
+                    None,
+                )
+            };
+            let set = if allocate_lowers_first {
+                let bounds = mandatory();
+                choices().and(db, build, || bounds)
+            } else {
+                choices().and(db, build, mandatory)
+            };
+            let diagram = set.diagram().unwrap();
+            let mut storage = builder.storage.borrow_mut();
+            let source_orders = storage.calculate_source_orders(diagram.source_order);
+            let mut walk = |check_validity: bool, visits: Option<usize>| {
+                let limits = if let Some(visits) = visits {
+                    SolutionLimits::bounded(
+                        SolutionBudget {
+                            visits,
+                            ..SolutionBudget::default()
+                        },
+                        build.budget,
+                    )
+                } else {
+                    SolutionLimits::unbounded(build.budget)
+                };
+                let (mut walker, mut path) = SolutionWalker::for_node(
+                    db,
+                    &env,
+                    &mut storage,
+                    source_orders.clone(),
+                    inferable,
+                    limits,
+                    diagram.node,
+                );
+                // The solver can permute the diagram independently of allocation order.
+                // The lower bounds share a suffix only if they follow all the upper bounds.
+                let shared_tail = path
+                    .discovered_constraints()
+                    .sorted_by_key(|id| id.into_inner().ordering())
+                    .rev()
+                    .take(lower.len())
+                    .all(|id| {
+                        matches!(
+                            storage.atomic_constraint_data(id),
+                            AtomicConstraint::ConcreteLower(_)
+                        )
+                    });
+                let support = storage.node_support(diagram.node).cloned();
+                let result = walker
+                    .visit_node(
+                        db,
+                        &env,
+                        &mut storage,
+                        &mut path,
+                        if check_validity {
+                            support.as_ref()
+                        } else {
+                            None
+                        },
+                        Polarity::Positive,
+                        diagram.node,
+                    )
+                    .continue_ok();
+                if result.is_ok() && first == wide {
+                    // The full walk derives the A-to-B lower implication. The
+                    // optimized walk must rely on the original evidence instead.
+                    let implied_lower = path.implied_constraints().any(|id| {
+                        matches!(
+                            storage.atomic_constraint_data(id),
+                            AtomicConstraint::ConcreteLower(_)
+                        )
+                    });
+                    let skipped = check_validity && shared_tail && visits != Some(16);
+                    assert_eq!(implied_lower, !skipped);
+                }
+                result.map(|()| walker.finish())
+            };
+            // T has no declared bound. Omitting the validation pass therefore
+            // gives an equivalent walk with full sequent discovery.
+            let expected = walk(false, None);
+            assert_matches!(expected, Ok(CandidateSolutions::Constrained(_)));
+            assert_eq!(walk(true, None), expected);
+            assert_eq!(walk(true, Some(SolutionBudget::default().visits)), expected);
+            // 16 visits suffice for the walk, but not the membership
+            // scans. A partially checked diagram must fall back intact.
+            assert_eq!(walk(true, Some(16)), expected);
+            assert_eq!(
+                walk(true, Some(0)),
+                Err(ProjectionError::TraversalBudgetExceeded)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn solution_budget_exhaustion_preserves_available_bindings() -> anyhow::Result<()> {
         let mut db = setup_db();
         db.write_dedented(
