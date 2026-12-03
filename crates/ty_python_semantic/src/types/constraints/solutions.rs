@@ -92,6 +92,9 @@ pub(super) struct SolutionWalker<'db, 'budget> {
 
     declared_constraint_solutions: FxHashMap<BoundTypeVarIdentity<'db>, Type<'db>>,
 
+    /// Failure attribution can revisit the same lower bounds with different upper bounds.
+    rejected_lower: Option<super::RejectedLower<'db>>,
+
     /// Nodes that we have already explored. We can't cache this only on the node ID, since the
     /// constraints that are in scope when we encounter the node can affect how we interpret its
     /// downstream edges. Even assignments to variables absent from the remaining subtree
@@ -146,6 +149,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             remaining_valid: None,
             remaining_failed_paths: None,
             declared_constraint_solutions: FxHashMap::default(),
+            rejected_lower: None,
             explored_nodes: FxHashSet::default(),
             node_is_satisfiable_on_path_cache: FxHashMap::default(),
             pending: Vec::default(),
@@ -174,7 +178,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
     /// With every atom on this path false, the diagram reaches its false terminal.
     /// Add those assignments to the path and check whether they can hold together.
     fn has_all_negative_counterexample(
-        &self,
+        &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
@@ -1665,7 +1669,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
     /// own right, since there are many other methods that assume that a path to `true` terminal
     /// indicates satisfiability.
     fn pending_candidate_solution<B: From<ProjectionError>>(
-        &self,
+        &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
@@ -1738,13 +1742,14 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         let mut violations = Vec::new();
         let mut typevars = Vec::with_capacity(mappings.len());
         for (bound_typevar, solver) in mappings {
-            let Some(mut solution) = continue_if_ok(solver.finish(
+            let Some(mut solution) = continue_if_ok(solver.finish_with_cache(
                 db,
                 env,
                 storage,
                 bound_typevar,
                 self.inferable,
                 self.limits.construction,
+                &mut self.rejected_lower,
             ))?
             else {
                 return ControlFlow::Continue(None);
