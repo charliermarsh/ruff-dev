@@ -11,8 +11,8 @@ use crate::types::constraints::paths::PathAssignments;
 use crate::types::constraints::sequents::SequentMap;
 use crate::types::constraints::support::Support;
 use crate::types::constraints::variables::{
-    AtomicConstraint, ConcreteEquivalenceBound, Constraint, ConstraintOperands,
-    ConstraintProvenance, UnsatisfiableBound, UnspecializedTypeVarPolicy,
+    AtomicConstraint, ConcreteEquivalenceBound, Constraint, ConstraintProvenance,
+    UnsatisfiableBound, UnspecializedTypeVarPolicy,
 };
 use crate::types::constraints::{
     ALWAYS_FALSE, ALWAYS_TRUE, Assignment, AtomicConstraintId, BoundedSolutionLimits,
@@ -92,6 +92,14 @@ pub(super) struct SolutionWalker<'db, 'budget> {
 
     declared_constraint_solutions: FxHashMap<BoundTypeVarIdentity<'db>, Type<'db>>,
 
+    /// Different paths often share atoms. Cache only facts that are independent
+    /// of the path, and compute them lazily so pruned paths do no extra work.
+    symbolic_lowers: FxHashMap<Type<'db>, bool>,
+    candidate_subjects: FxHashMap<AtomicConstraintId, [Option<BoundTypeVarInstance<'db>>; 2]>,
+
+    /// Failure attribution can revisit the same lower bounds with different upper bounds.
+    rejected_lower: Option<super::RejectedLower<'db>>,
+
     /// Nodes that we have already explored. We can't cache this only on the node ID, since the
     /// constraints that are in scope when we encounter the node can affect how we interpret its
     /// downstream edges. Even assignments to variables absent from the remaining subtree
@@ -146,6 +154,9 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             remaining_valid: None,
             remaining_failed_paths: None,
             declared_constraint_solutions: FxHashMap::default(),
+            symbolic_lowers: FxHashMap::default(),
+            candidate_subjects: FxHashMap::default(),
+            rejected_lower: None,
             explored_nodes: FxHashSet::default(),
             node_is_satisfiable_on_path_cache: FxHashMap::default(),
             pending: Vec::default(),
@@ -167,6 +178,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         mut self,
         unspecialized_type_var_policy: UnspecializedTypeVarPolicy,
     ) -> Self {
+        self.candidate_subjects.clear();
         self.unspecialized_type_var_policy = unspecialized_type_var_policy;
         self
     }
@@ -174,7 +186,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
     /// With every atom on this path false, the diagram reaches its false terminal.
     /// Add those assignments to the path and check whether they can hold together.
     fn has_all_negative_counterexample(
-        &self,
+        &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
@@ -830,7 +842,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         let Some(bound) = bound_typevar.typevar(db).upper_bound(db, env) else {
             return ControlFlow::Continue(true);
         };
-        let mut lower_bounds = SmallVec::<[(usize, Type<'db>); 4]>::new();
+        let mut lower_bounds = SmallVec::<[(AtomicConstraintId, Type<'db>); 4]>::new();
         let mut has_lower_inference = false;
         let mut has_symbolic_lower = false;
         // Inference or mixed lower bounds determine whether a solution is chosen, but validity
@@ -844,19 +856,20 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             let data = storage.atomic_constraint_data(constraint);
             if let Some(lower) = data.lower_bound_for(db, bound_typevar) {
                 has_lower_inference |= data.provenance() != ConstraintProvenance::VALIDITY;
-                has_symbolic_lower |=
-                    any_over_type_expanding_aliases(db, env, lower, Type::is_type_var);
-                let source_order = self
-                    .source_orders
-                    .get_index_of(&source)
-                    .unwrap_or(usize::MAX);
-                lower_bounds.push((source_order, lower));
+                has_symbolic_lower |= *self.symbolic_lowers.entry(lower).or_insert_with(|| {
+                    any_over_type_expanding_aliases(db, env, lower, Type::is_type_var)
+                });
+                lower_bounds.push((source, lower));
             }
         }
         if !has_lower_inference || !has_symbolic_lower {
             return ControlFlow::Continue(true);
         }
-        lower_bounds.sort_by_key(|(source_order, _)| *source_order);
+        lower_bounds.sort_by_cached_key(|(source, _)| {
+            self.source_orders
+                .get_index_of(source)
+                .unwrap_or(usize::MAX)
+        });
         let lower = UnionType::from_elements(db, env, lower_bounds.into_iter().map(|(_, ty)| ty));
         // Normalization can remove all type variables, as in `S | object`.
         if !any_over_type_expanding_aliases(db, env, lower, Type::is_type_var) {
@@ -1665,7 +1678,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
     /// own right, since there are many other methods that assume that a path to `true` terminal
     /// indicates satisfiability.
     fn pending_candidate_solution<B: From<ProjectionError>>(
-        &self,
+        &mut self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
         storage: &mut ConstraintSetStorage<'db>,
@@ -1674,25 +1687,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             &FxHashMap<BoundTypeVarInstance<'db>, SolutionViolationKind<'db>>,
         >,
     ) -> ControlFlow<B, Option<PendingCandidateSolution<'db>>> {
-        // Sort the constraints in each path by their `source_order`s, to ensure that we construct
-        // any unions or intersections in our type mappings in a stable order. Constraints might
-        // come out of `PathAssignments` with identical `source_order`s, but if they do, those
-        // "tied" constraints will still be ordered in a stable way. So we need a stable sort to
-        // retain that stable per-tie ordering.
-        let mut typevars: Vec<_> = path
-            .positive_constraints()
-            // Ignore any constraints that were replaced with other constraints on this path due to
-            // substituting an exact type for some typevar.
-            .filter(|(constraint, _)| !path.constraint_is_substituted(*constraint))
-            .map(|(constraint, source_constraint)| {
-                let source_order = self
-                    .source_orders
-                    .get_index_of(&source_constraint)
-                    .expect("every TDD constraint should have a source order");
-                (constraint, source_order)
-            })
-            .collect();
-        typevars.sort_by_key(|(_, source_order)| *source_order);
+        let typevars = path.ordered_constraints(&self.source_orders);
         let source_orders = typevars
             .iter()
             .map(|(_, source_order)| *source_order)
@@ -1702,49 +1697,36 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
         let mut mappings: FxIndexMap<BoundTypeVarInstance<'db>, CandidateTypeVarSolver<'db>> =
             FxIndexMap::default();
 
-        for (constraint, _) in typevars {
-            let constraint = storage.atomic_constraint_data(constraint);
-            let mut add_bound = |typevar, bound| {
-                if constraint.provides_candidate_bound(
+        for (id, _) in typevars {
+            let constraint = storage.atomic_constraint_data(id);
+            let subjects = self.candidate_subjects.entry(id).or_insert_with(|| {
+                constraint.candidate_subjects(
                     db,
                     env,
-                    Some(bound),
+                    storage,
+                    self.inferable,
                     self.unspecialized_type_var_policy,
-                ) {
-                    mappings
-                        .entry(typevar)
-                        .or_default()
-                        .add_constraint(db, typevar, constraint);
-                }
-            };
-
-            let (left, right) = match constraint.operands() {
-                ConstraintOperands::Concrete(typevar, bound) => {
-                    if typevar.is_inferable(db, self.inferable) {
-                        add_bound(typevar, bound);
-                    }
-                    continue;
-                }
-                ConstraintOperands::TypeVarRange(bound) => (bound.left, bound.right),
-                ConstraintOperands::TypeVarEquivalence(bound) => bound.in_builder(db, storage),
-            };
-
-            if left.is_inferable(db, self.inferable) || right.is_inferable(db, self.inferable) {
-                add_bound(left, Type::TypeVar(right));
-                add_bound(right, Type::TypeVar(left));
+                )
+            });
+            for typevar in subjects.iter().copied().flatten() {
+                mappings
+                    .entry(typevar)
+                    .or_default()
+                    .add_constraint(db, typevar, constraint);
             }
         }
 
         let mut violations = Vec::new();
         let mut typevars = Vec::with_capacity(mappings.len());
         for (bound_typevar, solver) in mappings {
-            let Some(mut solution) = continue_if_ok(solver.finish(
+            let Some(mut solution) = continue_if_ok(solver.finish_with_cache(
                 db,
                 env,
                 storage,
                 bound_typevar,
                 self.inferable,
                 self.limits.construction,
+                &mut self.rejected_lower,
             ))?
             else {
                 return ControlFlow::Continue(None);
@@ -1859,9 +1841,14 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             }
         }
 
-        // Construct diagnostic lower bounds in the same stable source order as normal solutions.
-        let mut inference_constraints: Vec<_> = path.positive_constraints().collect();
-        inference_constraints.sort_by_key(|(_, source)| self.source_orders.get_index_of(source));
+        // Only constrained variables need the original evidence in source order.
+        let inference_constraints = if constrained.is_empty() {
+            Vec::new()
+        } else {
+            let mut constraints: Vec<_> = path.positive_constraints().collect();
+            constraints.sort_by_key(|(_, source)| self.source_orders.get_index_of(source));
+            constraints
+        };
         for (bound_typevar, constrained_typevar) in constrained {
             let Some(evidence) = self.candidate_evidence(
                 db,
