@@ -567,6 +567,11 @@ pub(crate) struct ApplyTypeMappingVisitor<'env, 'db> {
     /// Whether materialization also transforms type-variable bounds and defaults.
     materialize_typevar_bounds_and_defaults: bool,
     default: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
+    /// The root mapping whose results we can reuse outside recursion guards.
+    /// Visitors shared by unrelated mappings leave this unset.
+    cache_mapping: Option<&'env TypeMapping<'env, 'db>>,
+    guarded: Cell<bool>,
+    uncached_visits_remaining: Cell<u8>,
     /// A method's context, receiver, and return type often repeat the same `Self`.
     specialized_self: Cell<Option<SpecializedSelf<'db>>>,
     /// Transforms argument hints in contravariant positions, such as callback inputs.
@@ -593,6 +598,9 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             recursion_context: None,
             materialize_typevar_bounds_and_defaults: true,
             default: OnceCell::default(),
+            cache_mapping: None,
+            guarded: Cell::new(false),
+            uncached_visits_remaining: Cell::new(32),
             specialized_self: Cell::default(),
             flipped_argument_transformer: OnceCell::default(),
             top_materialization: OnceCell::default(),
@@ -624,13 +632,10 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             .get_or_init(|| Rc::new(CycleDetector::new(true)))
     }
 
-    fn visit(
+    fn transformer(
         &self,
-        db: &'db dyn Db,
-        ty: Type<'db>,
         type_mapping: &TypeMapping<'_, 'db>,
-        func: impl FnOnce() -> Type<'db>,
-    ) -> Type<'db> {
+    ) -> &TypeTransformer<'db, ApplyTypeMappingTag> {
         let type_transformer = match type_mapping {
             TypeMapping::ApplySpecialization(ApplySpecialization::ArgumentHint {
                 flipped: true,
@@ -650,9 +655,24 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             TypeMapping::Promote(PromotionMode::Off, _) => &self.skip_promotion,
             _ => &self.default,
         };
-        let type_transformer = type_transformer.get_or_init(Box::default);
+        type_transformer.get_or_init(Box::default)
+    }
+
+    fn visit(
+        &self,
+        db: &'db dyn Db,
+        ty: Type<'db>,
+        type_mapping: &TypeMapping<'_, 'db>,
+        func: impl FnOnce() -> Type<'db>,
+    ) -> Type<'db> {
+        let type_transformer = self.transformer(type_mapping);
         let TypeMapping::Materialize(kind) = type_mapping else {
-            return type_transformer.visit_type(db, ty, func);
+            // A recursive fallback may depend on which alias or callable is
+            // active. Reuse shared subtrees only outside these guards.
+            let was_guarded = self.guarded.replace(true);
+            let result = type_transformer.visit_type(db, ty, func);
+            self.guarded.set(was_guarded);
+            return result;
         };
         let key = (ty, *kind);
         if let Some(cached) = self.dependent_materializations.borrow().get(&key) {
@@ -10192,7 +10212,17 @@ impl<'db> Type<'db> {
         type_mapping: &TypeMapping<'a, 'db>,
         tcx: TypeContext<'db>,
     ) -> Type<'db> {
-        self.apply_type_mapping_impl(db, type_mapping, tcx, &ApplyTypeMappingVisitor::new(env))
+        let mut visitor = ApplyTypeMappingVisitor::new(env);
+        if matches!(
+            type_mapping,
+            TypeMapping::ApplySpecialization(
+                ApplySpecialization::Specialization { .. }
+                    | ApplySpecialization::Single(.., generics::AliasPolicy::Preserve)
+            ) | TypeMapping::Promote(..)
+        ) {
+            visitor.cache_mapping = Some(type_mapping);
+        }
+        self.apply_type_mapping_impl(db, type_mapping, tcx, &visitor)
     }
 
     fn apply_type_mapping_impl<'a>(
@@ -10323,10 +10353,39 @@ impl<'db> Type<'db> {
         if matches!(self, Type::Callable(_) | Type::FunctionLiteral(_))
             || (self.is_union() && matches!(type_mapping, TypeMapping::Materialize(_)))
         {
-            visitor.visit(db, self, type_mapping, map)
-        } else {
-            map()
+            return visitor.visit(db, self, type_mapping, map);
         }
+
+        if let Some(mapping) = visitor.cache_mapping
+            && !visitor.guarded.get()
+            && matches!(
+                self,
+                Type::Union(_) | Type::NominalInstance(_) | Type::GenericAlias(_)
+            )
+            && tcx.expected_type().is_none()
+        {
+            // Each substitution of `Pair[T, T]` for `T` doubles the number of paths
+            // to the same inner pair. Delay caching so small mappings avoid hashing.
+            // Count completed visits so a single deep chain also skips the cache.
+            if visitor.uncached_visits_remaining.get() > 0 {
+                let result = map();
+                visitor
+                    .uncached_visits_remaining
+                    .update(|n| n.saturating_sub(1));
+                return result;
+            }
+
+            // Promotion can reverse in a nested argument. Each direction has
+            // its own transformer, so both can safely reuse their results.
+            let same_mapping = match (mapping, type_mapping) {
+                (TypeMapping::Promote(_, left), TypeMapping::Promote(_, right)) => left == right,
+                _ => mapping == type_mapping,
+            };
+            if same_mapping {
+                return visitor.transformer(type_mapping).memoize(self, map);
+            }
+        }
+        map()
     }
 
     /// Collect one set of alternatives per distinct intersection-valued parameter list.

@@ -1060,6 +1060,18 @@ impl<Tag> Default for TypeTransformer<'_, Tag> {
 }
 
 impl<'db, Tag> TypeTransformer<'db, Tag> {
+    /// Reuse a completed transformation without installing a recursion guard.
+    /// Only use this for types that never need a guard in this transformer.
+    /// Guarded visits share this cache and can depend on the active recursion stack.
+    pub(super) fn memoize(&self, ty: Type<'db>, compute: impl FnOnce() -> Type<'db>) -> Type<'db> {
+        if let Some(result) = self.cache.borrow().get(&ty) {
+            return *result;
+        }
+        let result = compute();
+        self.cache.borrow_mut().insert_completed(ty, result);
+        result
+    }
+
     #[inline]
     pub(crate) fn visit_type(
         &self,
