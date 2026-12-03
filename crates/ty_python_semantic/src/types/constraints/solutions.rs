@@ -92,6 +92,10 @@ pub(super) struct SolutionWalker<'db, 'budget> {
 
     declared_constraint_solutions: FxHashMap<BoundTypeVarIdentity<'db>, Type<'db>>,
 
+    /// Different paths often share atoms. Cache only facts that are independent
+    /// of the path, and compute them lazily so pruned paths do no extra work.
+    symbolic_lowers: FxHashMap<Type<'db>, bool>,
+
     /// Nodes that we have already explored. We can't cache this only on the node ID, since the
     /// constraints that are in scope when we encounter the node can affect how we interpret its
     /// downstream edges. Even assignments to variables absent from the remaining subtree
@@ -146,6 +150,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             remaining_valid: None,
             remaining_failed_paths: None,
             declared_constraint_solutions: FxHashMap::default(),
+            symbolic_lowers: FxHashMap::default(),
             explored_nodes: FxHashSet::default(),
             node_is_satisfiable_on_path_cache: FxHashMap::default(),
             pending: Vec::default(),
@@ -844,8 +849,9 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             let data = storage.atomic_constraint_data(constraint);
             if let Some(lower) = data.lower_bound_for(db, bound_typevar) {
                 has_lower_inference |= data.provenance() != ConstraintProvenance::VALIDITY;
-                has_symbolic_lower |=
-                    any_over_type_expanding_aliases(db, env, lower, Type::is_type_var);
+                has_symbolic_lower |= *self.symbolic_lowers.entry(lower).or_insert_with(|| {
+                    any_over_type_expanding_aliases(db, env, lower, Type::is_type_var)
+                });
                 let source_order = self
                     .source_orders
                     .get_index_of(&source)
