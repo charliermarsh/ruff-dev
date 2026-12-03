@@ -574,6 +574,14 @@ pub(crate) struct ApplyTypeMappingVisitor<'env, 'db> {
     uncached_visits_remaining: Cell<u8>,
     /// A method's context, receiver, and return type often repeat the same `Self`.
     specialized_self: Cell<Option<SpecializedSelf<'db>>>,
+    materialization_equivalence: OnceCell<MaterializationEquivalenceVisitor<'db>>,
+    other_caches: OnceCell<Box<TypeMappingCaches<'db>>>,
+}
+
+/// Most mappings need at most the default transformer. Keep the other modes and
+/// their materialization state off the stack until a traversal uses one of them.
+#[derive(Default)]
+struct TypeMappingCaches<'db> {
     /// Transforms argument hints in contravariant positions, such as callback inputs.
     /// If sibling inference leaves `T` unsolved, these positions can still use
     /// the full call's binding for `T`. The default transformer caches by type
@@ -585,7 +593,6 @@ pub(crate) struct ApplyTypeMappingVisitor<'env, 'db> {
     bottom_specialization_materialization: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
     promotion: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
     skip_promotion: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
-    materialization_equivalence: OnceCell<MaterializationEquivalenceVisitor<'db>>,
     materialization_dependencies: RefCell<Vec<MaterializationDependency<'db>>>,
     dependent_materializations:
         RefCell<FxHashMap<MaterializationDependency<'db>, DependentMaterialization<'db>>>,
@@ -602,16 +609,8 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             guarded: Cell::new(false),
             uncached_visits_remaining: Cell::new(32),
             specialized_self: Cell::default(),
-            flipped_argument_transformer: OnceCell::default(),
-            top_materialization: OnceCell::default(),
-            bottom_materialization: OnceCell::default(),
-            top_specialization_materialization: OnceCell::default(),
-            bottom_specialization_materialization: OnceCell::default(),
-            promotion: OnceCell::default(),
-            skip_promotion: OnceCell::default(),
             materialization_equivalence: OnceCell::default(),
-            materialization_dependencies: RefCell::default(),
-            dependent_materializations: RefCell::default(),
+            other_caches: OnceCell::new(),
         }
     }
 
@@ -632,27 +631,31 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             .get_or_init(|| Rc::new(CycleDetector::new(true)))
     }
 
+    /// Select the cache for this mapping, keeping opposite directions separate.
     fn transformer(
         &self,
         type_mapping: &TypeMapping<'_, 'db>,
     ) -> &TypeTransformer<'db, ApplyTypeMappingTag> {
+        let other = || self.other_caches.get_or_init(Box::default);
         let type_transformer = match type_mapping {
             TypeMapping::ApplySpecialization(ApplySpecialization::ArgumentHint {
                 flipped: true,
                 ..
-            }) => &self.flipped_argument_transformer,
-            TypeMapping::Materialize(MaterializationKind::Top) => &self.top_materialization,
-            TypeMapping::Materialize(MaterializationKind::Bottom) => &self.bottom_materialization,
+            }) => &other().flipped_argument_transformer,
+            TypeMapping::Materialize(MaterializationKind::Top) => &other().top_materialization,
+            TypeMapping::Materialize(MaterializationKind::Bottom) => {
+                &other().bottom_materialization
+            }
             TypeMapping::ApplySpecializationWithMaterialization {
                 materialization_kind: MaterializationKind::Top,
                 ..
-            } => &self.top_specialization_materialization,
+            } => &other().top_specialization_materialization,
             TypeMapping::ApplySpecializationWithMaterialization {
                 materialization_kind: MaterializationKind::Bottom,
                 ..
-            } => &self.bottom_specialization_materialization,
-            TypeMapping::Promote(PromotionMode::On, _) => &self.promotion,
-            TypeMapping::Promote(PromotionMode::Off, _) => &self.skip_promotion,
+            } => &other().bottom_specialization_materialization,
+            TypeMapping::Promote(PromotionMode::On, _) => &other().promotion,
+            TypeMapping::Promote(PromotionMode::Off, _) => &other().skip_promotion,
             _ => &self.default,
         };
         type_transformer.get_or_init(Box::default)
@@ -674,14 +677,16 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             self.guarded.set(was_guarded);
             return result;
         };
+        let caches = self.other_caches.get_or_init(Box::default);
         let key = (ty, *kind);
-        if let Some(cached) = self.dependent_materializations.borrow().get(&key) {
-            self.materialization_dependencies
+        if let Some(cached) = caches.dependent_materializations.borrow().get(&key) {
+            caches
+                .materialization_dependencies
                 .borrow_mut()
                 .extend_from_slice(&cached.dependencies);
             return cached.result;
         }
-        let dependencies_start = self.materialization_dependencies.borrow().len();
+        let dependencies_start = caches.materialization_dependencies.borrow().len();
         type_transformer.visit_type_with_cycle_fallback(
             db,
             ty,
@@ -693,7 +698,8 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
                 if matches!(ty, Type::Callable(_) | Type::Union(_)) {
                     None
                 } else {
-                    self.materialization_dependencies
+                    caches
+                        .materialization_dependencies
                         .borrow_mut()
                         .push((active, *kind));
                     Some(ty)
@@ -703,14 +709,14 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
                 // A fallback leaves a recursive reference unchanged. Intermediate results
                 // depend on that active guard, even across a variance change. Once the
                 // guard itself finishes, its result can be reused outside that cycle.
-                let mut dependencies = self.materialization_dependencies.borrow_mut();
+                let mut dependencies = caches.materialization_dependencies.borrow_mut();
                 let mut seen = FxHashSet::default();
                 dependencies
                     .extract_if(dependencies_start.., |dependency| {
                         !seen.insert(*dependency) || *dependency == key
                     })
                     .for_each(drop);
-                let mut dependent_materializations = self.dependent_materializations.borrow_mut();
+                let mut dependent_materializations = caches.dependent_materializations.borrow_mut();
                 // Only scan when this guard was used as a dependency. Most children of a
                 // recursive alias depend only on the alias, so scanning each is quadratic.
                 if seen.contains(&key) {
