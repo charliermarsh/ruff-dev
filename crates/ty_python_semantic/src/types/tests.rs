@@ -628,6 +628,26 @@ fn object_absorbs_divergent_in_unions() {
 }
 
 #[test]
+fn promotion_preserves_literals_in_invariant_arguments() {
+    let db = &setup_db();
+    let env = db.program_environment();
+    let pair = |left, right| Type::heterogeneous_tuple(db, &env, [left, right]);
+    let shared = pair(Type::int_literal(1), Type::int_literal(2));
+    let list = KnownClass::List.to_specialized_instance(db, &env, &[shared]);
+    let int = KnownClass::Int.to_instance(db, &env);
+
+    // The same tuple occurs on its own and inside an invariant list.
+    assert_eq!(
+        pair(shared, list).promote(db, &env),
+        pair(pair(int, int), list)
+    );
+    assert_eq!(
+        pair(list, shared).promote(db, &env),
+        pair(list, pair(int, int))
+    );
+}
+
+#[test]
 fn recursive_normalization_keeps_the_outer_list_around_divergent() {
     let db = &setup_db();
     let env = db.program_environment();

@@ -391,6 +391,19 @@ impl<'db> NominalInstanceType<'db> {
         }
     }
 
+    pub(super) fn has_multiple_arguments(self, db: &'db dyn Db) -> bool {
+        match self.0 {
+            NominalInstanceInner::ExactTuple(tuple) => {
+                tuple.tuple(db).iter_element_types(db).nth(1).is_some()
+            }
+            NominalInstanceInner::NonTuple(class) => class
+                .class(db)
+                .into_generic_alias()
+                .is_some_and(|alias| alias.specialization(db).types(db).len() > 1),
+            NominalInstanceInner::SysVersionInfo | NominalInstanceInner::Object => false,
+        }
+    }
+
     /// If this type is an *exact* tuple type (*not* a subclass of `tuple`), returns the
     /// tuple spec.
     ///
