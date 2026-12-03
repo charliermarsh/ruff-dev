@@ -2273,7 +2273,7 @@ enum SourceOrder {
 ///
 /// The same type can be both evidence and a validity restriction. Keep each clause's
 /// provenance and deduplicate types only after selecting the clauses for a union.
-#[derive(Default)]
+#[derive(Default, Eq, PartialEq)]
 struct LowerBound<'db> {
     clauses: SmallVec<[(ConstraintProvenance, Type<'db>); 1]>,
 }
@@ -2585,8 +2585,14 @@ impl<'db> UpperBound<'db> {
             )
         };
         let mut always = true;
-        for clause in self.iter_clauses(source) {
-            if !when_assignable(clause)
+        for (index, clause) in self.iter_clauses(source).enumerate() {
+            let relation = when_assignable(clause);
+            // The conjunction below would stop at the first false relation. If it
+            // comes first, there are no earlier imports to charge to the budget.
+            if index == 0 && relation.node == ALWAYS_FALSE {
+                return Ok(false);
+            }
+            if !relation
                 .query(|_, when| when.try_is_always_satisfied(db, env, inferable, construction))?
             {
                 always = false;
@@ -3740,6 +3746,13 @@ struct CandidateTypeVarSolver<'db> {
     has_declared_lower_evidence: bool,
 }
 
+/// Failure attribution can solve the same path with and without its declared
+/// upper bound. The evidence union depends only on the ordered lower clauses.
+struct RejectedLower<'db> {
+    lower: LowerBound<'db>,
+    evidence: Type<'db>,
+}
+
 impl<'db> CandidateTypeVarSolver<'db> {
     fn add_constraint(
         &mut self,
@@ -3807,6 +3820,30 @@ impl<'db> CandidateTypeVarSolver<'db> {
         inferable: TypeVarSet<'db>,
         construction: &ConstructionBudget,
     ) -> Result<Option<CandidateTypeVarSolution<'db>>, ProjectionError> {
+        self.finish_with_cache(
+            db,
+            env,
+            storage,
+            bound_typevar,
+            inferable,
+            construction,
+            &mut None,
+        )
+    }
+
+    /// Reuse the last rejected evidence union when explaining a failure. Each
+    /// attempt still checks its own upper bounds and construction budget.
+    #[expect(clippy::too_many_arguments)]
+    fn finish_with_cache(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        bound_typevar: BoundTypeVarInstance<'db>,
+        inferable: TypeVarSet<'db>,
+        construction: &ConstructionBudget,
+        rejected: &mut Option<RejectedLower<'db>>,
+    ) -> Result<Option<CandidateTypeVarSolution<'db>>, ProjectionError> {
         let Self {
             lower,
             mut upper,
@@ -3839,7 +3876,10 @@ impl<'db> CandidateTypeVarSolver<'db> {
                     })
             });
 
-        let evidence_lower = lower.evidence(db, env, EvidenceSource::All);
+        let evidence_lower = match rejected.as_ref() {
+            Some(previous) if previous.lower == lower => Some(previous.evidence),
+            _ => lower.evidence(db, env, EvidenceSource::All),
+        };
         let (inferred_lower, declared_lower) = if has_declared_lower_evidence {
             (
                 lower.evidence(db, env, EvidenceSource::Inferred),
@@ -3865,20 +3905,28 @@ impl<'db> CandidateTypeVarSolver<'db> {
             has_only_non_concrete_evidence,
             selected_declared_constraint: None,
         };
-        let lower = range.effective_lower(db, env, EvidenceSource::All);
+        let effective_lower = range.effective_lower(db, env, EvidenceSource::All);
         // With no lower bound there is no lower endpoint to compare. In particular, the
         // ordinary `Never` used to represent missing evidence is outside the ParamSpec domain.
-        Ok((lower.is_never()
+        if effective_lower.is_never()
             || range.upper.permits_lower_bound(
                 db,
                 env,
                 storage,
                 inferable,
                 EvidenceSource::All,
-                lower,
+                effective_lower,
                 construction,
-            )?)
-        .then_some(range))
+            )?
+        {
+            return Ok(Some(range));
+        }
+        if lower.clauses.len() > 1
+            && let Some(evidence) = evidence_lower
+        {
+            *rejected = Some(RejectedLower { lower, evidence });
+        }
+        Ok(None)
     }
 }
 
@@ -6302,6 +6350,85 @@ mod tests {
             assert_eq!(mentioned, vec![t, u]);
             assert!(support.is_complete());
         }
+    }
+
+    #[test]
+    fn lower_choices_preserve_source_order_on_valid_and_rejected_paths() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let builder = ConstraintSetBuilder::new();
+        let build = builder.unlimited();
+        let upper = known_instance(db, KnownClass::Int);
+        let t = create_typevar(db, "T")
+            .map_bound_or_constraints(db, |_| Some(TypeVarBoundOrConstraints::UpperBound(upper)));
+        let lower = |ty| {
+            ConstraintSet::constrain_typevar_lower_bound(
+                db,
+                &env,
+                build,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
+                t,
+                ty,
+            )
+        };
+        let int = Type::int_literal;
+        let string = known_instance(db, KnownClass::Str);
+        let choices = [
+            [int(0), int(1)],
+            [int(2), int(3)],
+            [int(4), int(5)],
+            [int(6), string],
+        ];
+        // Allocate the pairs in one order and combine them in the opposite source order.
+        let pairs = choices.map(|[a, b]| lower(a).or(db, build, || lower(b)));
+        let set = pairs
+            .into_iter()
+            .fold(lower(int(8)), |set, pair| pair.and(db, build, || set));
+        let compute = |limits| {
+            CandidateSolutions::compute(
+                db,
+                &env,
+                set,
+                TypeVarSet::All,
+                limits,
+                UnspecializedTypeVarPolicy::Ignore,
+                CandidateSearch::All(ReportDiagnostics::Yes),
+            )
+        };
+        let bounded = SolutionLimits::bounded(SolutionBudget::default(), build.budget);
+        let CandidateSolutions::Constrained(paths) = compute(bounded).unwrap() else {
+            panic!("expected one candidate per path");
+        };
+        let [a, b, c, d] = choices;
+        for (path, (w, x, y, z)) in paths.iter().zip_eq(itertools::iproduct!(d, c, b, a)) {
+            let expected = UnionType::from_elements(db, &env, [w, x, y, z, int(8)]);
+            let [solution] = &*path.typevars else {
+                panic!("expected a single solution for T");
+            };
+            assert_eq!(solution.evidence_lower, Some(expected));
+            if w == string {
+                let SolutionValidity::Invalid(violations) = &path.validity else {
+                    panic!("str violates the declared upper bound of int");
+                };
+                assert_eq!(violations.len(), 1);
+                assert_eq!(
+                    violations[0].kind,
+                    SolutionViolationKind::UpperBound(Some(expected))
+                );
+            } else {
+                assert_eq!(path.validity, SolutionValidity::Valid);
+            }
+        }
+        let short = SolutionLimits::bounded(
+            SolutionBudget {
+                paths: 15,
+                ..SolutionBudget::default()
+            },
+            build.budget,
+        );
+        assert_eq!(compute(short), Err(ProjectionError::PathBudgetExceeded));
     }
 
     #[test]
