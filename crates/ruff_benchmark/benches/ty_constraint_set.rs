@@ -473,6 +473,45 @@ def check(make: Callable[[], {union}]) -> None:
     }
 }
 
+/// The four pairs give the solver enough choices to try projecting lower bounds.
+/// Keep the callback last. Its upper bound (`T ≤ str`) rules out every choice in the
+/// first overload, so we can skip expanding the shared tuple alias in the first argument.
+fn benchmark_shared_alias_lower_bound(criterion: &mut Criterion) {
+    const DEPTH: usize = 16;
+
+    setup_rayon();
+
+    let mut code = String::from("from typing import Callable, overload\n\ntype A0 = int\n");
+    for i in 0..DEPTH {
+        writeln!(&mut code, "type A{} = tuple[A{i}, A{i}]", i + 1).ok();
+    }
+    writeln!(
+        &mut code,
+        "
+type Pair[T] = tuple[T, object] | tuple[object, T]
+
+@overload
+def pick[T: int | tuple](
+    arg: tuple[T, Pair[T], Pair[T], Pair[T], Pair[T], Callable[[T], None]],
+) -> None: ...
+@overload
+def pick(arg: object) -> None: ...
+def pick(arg: object) -> None: ...
+
+def check(value: A{DEPTH}, callback: Callable[[str], None]) -> None:
+    pick((value, (0, 1), (2, 3), (4, 5), (6, 7), callback))"
+    )
+    .ok();
+
+    criterion.bench_function("ty_micro[shared_alias_lower_bound]", |b| {
+        b.iter_batched_ref(
+            || setup_micro_case(&code),
+            |Case { db }| assert_eq!(db.check().len(), 0),
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 /// Regression benchmark for <https://github.com/astral-sh/ty/issues/5088>.
 ///
 /// Each string can constrain `T` directly or through its characters. Putting the long string
@@ -1218,6 +1257,7 @@ criterion_group!(
     benchmark_counterexample_behind_implied_bound,
     benchmark_many_upper_bound_callbacks,
     benchmark_incompatible_lower_bound_alternatives,
+    benchmark_shared_alias_lower_bound,
     benchmark_string_or_sequence_inference,
     benchmark_long_valid_bound_prefix,
     benchmark_pandas_tdd,

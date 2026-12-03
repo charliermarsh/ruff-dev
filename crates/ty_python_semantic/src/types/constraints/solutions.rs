@@ -473,11 +473,7 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
             let AtomicConstraint::ConcreteLower(lower) = storage.atomic_constraint_data(id) else {
                 return None;
             };
-            if lower.typevar != variable
-                || lower.provenance != ConstraintProvenance::INFERRED
-                || any_over_type_expanding_aliases(db, env, lower.bound, Type::is_type_var)
-                || lower.bound.has_unspecialized_type_var(db, env)
-            {
+            if lower.typevar != variable || lower.provenance != ConstraintProvenance::INFERRED {
                 return None;
             }
             // A mandatory bound has no choice bit and appears on every path.
@@ -489,6 +485,16 @@ impl<'db, 'budget> SolutionWalker<'db, 'budget> {
                 lower.bound,
             ));
         }
+
+        // Check every atom before expanding aliases. A later upper bound can rule out
+        // the shortcut, and expanding a shared alias can take exponential time.
+        if bounds.iter().any(|&(_, _, _, bound)| {
+            any_over_type_expanding_aliases(db, env, bound, Type::is_type_var)
+                || bound.has_unspecialized_type_var(db, env)
+        }) {
+            return None;
+        }
+
         let mut atoms: Vec<_> = alternatives.into_iter().map(|(id, _, _)| id).collect();
         atoms.push(upper_id);
         self.require_independent_bounds(db, env, storage, &atoms)?;
