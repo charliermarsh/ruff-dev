@@ -10318,8 +10318,11 @@ impl<'db> Type<'db> {
         if let TypeMapping::ApplySpecialization(specialization)
         | TypeMapping::ApplySpecializationWithMaterialization { specialization, .. } =
             type_mapping
+            && let Some(signatures) = self.signatures_for_specialization(db, specialization)
         {
-            let Some(choices) = self.paramspec_choices(db, visitor.env, specialization) else {
+            let Some(choices) =
+                Self::paramspec_choices(db, visitor.env, specialization, signatures)
+            else {
                 return Type::Callable(CallableType::unknown(db));
             };
 
@@ -10394,20 +10397,12 @@ impl<'db> Type<'db> {
         map()
     }
 
-    /// Collect one set of alternatives per distinct intersection-valued parameter list.
-    /// An empty collection means ordinary substitution is enough. Return `None` if the
-    /// Cartesian product would exceed the expansion limit.
-    ///
-    /// Finish collecting before descending into nested callables, so that each level
-    /// can release the temporary iterators and set of parameter identities.
-    fn paramspec_choices(
+    /// Return the signatures that can introduce intersection-valued `ParamSpec`s.
+    fn signatures_for_specialization(
         self,
         db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
         specialization: &ApplySpecialization<'_, 'db>,
-    ) -> Option<ParamSpecChoices<'db>> {
-        const MAX_PARAMSPEC_EXPANSION: usize = 64;
-
+    ) -> Option<&'db CallableSignature<'db>> {
         let function_signatures = |function: FunctionType<'db>| {
             if specialization.preserves_lazy_signatures() {
                 function.updated_signature(db)
@@ -10416,7 +10411,7 @@ impl<'db> Type<'db> {
             }
         };
 
-        let signatures = match self {
+        match self {
             Type::FunctionLiteral(function) => function_signatures(function),
             Type::BoundMethod(method)
             | Type::KnownBoundMethod(KnownBoundMethodType::MethodTypeDunderGet(method)) => {
@@ -10429,13 +10424,28 @@ impl<'db> Type<'db> {
                 }
             }
             Type::Callable(callable) => Some(callable.signatures(db)),
-            _ => return Some(Vec::new()),
-        };
+            _ => None,
+        }
+    }
+
+    /// Collect one set of alternatives per distinct intersection-valued parameter list.
+    /// An empty collection means ordinary substitution is enough. Return `None` if the
+    /// Cartesian product would exceed the expansion limit.
+    ///
+    /// Finish collecting before descending into nested callables, so that each level
+    /// can release the temporary iterators and set of parameter identities.
+    #[inline(never)] // Keep temporary collections off the recursive type mapping stack.
+    fn paramspec_choices(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        specialization: &ApplySpecialization<'_, 'db>,
+        signatures: &CallableSignature<'db>,
+    ) -> Option<ParamSpecChoices<'db>> {
+        const MAX_PARAMSPEC_EXPANSION: usize = 64;
 
         let mut seen = FxHashSet::default();
         let intersection_paramspecs = signatures
-            .into_iter()
-            .flat_map(|signatures| signatures.iter())
+            .iter()
             .filter_map(|signature| {
                 let (_, typevar) = signature.parameters().as_paramspec_with_prefix()?;
                 let value = specialization.get(db, typevar)?.as_paramspec_value(db)?;
