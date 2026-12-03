@@ -6305,6 +6305,57 @@ mod tests {
     }
 
     #[test]
+    fn independent_lower_choices_preserve_candidates_and_path_order() {
+        let db = setup_db();
+        let db = &db;
+        let env = db.program_environment();
+        let builder = ConstraintSetBuilder::new();
+        let build = builder.unlimited();
+        let upper = known_instance(db, KnownClass::Int);
+        let t = create_typevar(db, "T")
+            .map_bound_or_constraints(db, |_| Some(TypeVarBoundOrConstraints::UpperBound(upper)));
+        let lower = |n| {
+            ConstraintSet::constrain_typevar_lower_bound(
+                db,
+                &env,
+                build,
+                ConstraintProvenance::INFERRED,
+                TypeVarSet::All,
+                t,
+                Type::int_literal(n),
+            )
+        };
+        let choices = [0, 2, 4, 6].map(|n| lower(n).or(db, build, || lower(n + 1)));
+        // Prepending each pair reverses the source order relative to the diagram.
+        let set = choices
+            .into_iter()
+            .fold(lower(8), |set, pair| pair.and(db, build, || set));
+        let compute = |limits| {
+            CandidateSolutions::compute(
+                db,
+                &env,
+                set,
+                TypeVarSet::All,
+                limits,
+                UnspecializedTypeVarPolicy::Ignore,
+                CandidateSearch::All(ReportDiagnostics::Yes),
+            )
+        };
+        let expected = compute(SolutionLimits::unbounded(build.budget)).unwrap();
+        assert!(matches!(&expected, CandidateSolutions::Constrained(paths) if paths.len() == 16));
+        let bounded = SolutionLimits::bounded(SolutionBudget::default(), build.budget);
+        assert_eq!(compute(bounded), Ok(expected));
+        let short = SolutionLimits::bounded(
+            SolutionBudget {
+                paths: 15,
+                ..SolutionBudget::default()
+            },
+            build.budget,
+        );
+        assert_eq!(compute(short), Err(ProjectionError::PathBudgetExceeded));
+    }
+
+    #[test]
     fn validity_closes_over_typevars_in_declared_upper_bounds() {
         // Both evidence paths violate `T ≤ U ≤ int`. `U` occurs only in `T`'s declared upper bound,
         // so rejecting them requires validity traversal to add `U` to its worklist.
