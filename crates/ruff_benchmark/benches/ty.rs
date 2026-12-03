@@ -224,6 +224,26 @@ fn benchmark_micro_case(criterion: &mut Criterion, name: &str, code: &str) {
     });
 }
 
+/// Each field access doubles the paths to `T` through two different tuple types.
+/// Inferring the list element type promotes the entire result.
+fn benchmark_shared_type_mapping(criterion: &mut Criterion) {
+    let mut code = String::from(
+        "
+        from __future__ import annotations
+
+        class Grow[T]:
+            deeper: Grow[tuple[tuple[T, int], tuple[str, T]]]
+
+        def use(x0: Grow[int]):",
+    );
+    let depth = 16;
+    for i in 1..=depth {
+        write!(code, "\n            x{i} = x{}.deeper", i - 1).unwrap();
+    }
+    write!(code, "\n            result = [x{depth}]").unwrap();
+    benchmark_micro_case(criterion, "ty_micro[shared_type_mapping]", &code);
+}
+
 /// Shared recursive references should reuse constructor bodies when aliases are unfolded.
 fn benchmark_mutually_recursive_aliases(criterion: &mut Criterion) {
     // Cover both sparse and dense references between specialized aliases.
@@ -3271,6 +3291,7 @@ fn datetype(criterion: &mut Criterion) {
 criterion_group!(check_file, benchmark_cold, benchmark_incremental);
 criterion_group!(
     micro,
+    benchmark_shared_type_mapping,
     benchmark_mutually_recursive_aliases,
     benchmark_dense_recursive_alias_definitions,
     benchmark_many_string_assignments,

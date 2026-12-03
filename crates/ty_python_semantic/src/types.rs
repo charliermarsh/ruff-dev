@@ -567,8 +567,21 @@ pub(crate) struct ApplyTypeMappingVisitor<'env, 'db> {
     /// Whether materialization also transforms type-variable bounds and defaults.
     materialize_typevar_bounds_and_defaults: bool,
     default: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
+    /// The root mapping whose results we can reuse outside recursion guards.
+    /// Visitors shared by unrelated mappings leave this unset.
+    cache_mapping: Option<&'env TypeMapping<'env, 'db>>,
+    guarded: Cell<bool>,
+    finished_subtree: Cell<bool>,
     /// A method's context, receiver, and return type often repeat the same `Self`.
     specialized_self: Cell<Option<SpecializedSelf<'db>>>,
+    materialization_equivalence: OnceCell<MaterializationEquivalenceVisitor<'db>>,
+    other_caches: OnceCell<Box<TypeMappingCaches<'db>>>,
+}
+
+/// Most mappings need at most the default transformer. Keep the other modes and
+/// their materialization state off the stack until a traversal uses one of them.
+#[derive(Default)]
+struct TypeMappingCaches<'db> {
     /// Transforms argument hints in contravariant positions, such as callback inputs.
     /// If sibling inference leaves `T` unsolved, these positions can still use
     /// the full call's binding for `T`. The default transformer caches by type
@@ -580,7 +593,6 @@ pub(crate) struct ApplyTypeMappingVisitor<'env, 'db> {
     bottom_specialization_materialization: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
     promotion: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
     skip_promotion: OnceCell<Box<TypeTransformer<'db, ApplyTypeMappingTag>>>,
-    materialization_equivalence: OnceCell<MaterializationEquivalenceVisitor<'db>>,
     materialization_dependencies: RefCell<Vec<MaterializationDependency<'db>>>,
     dependent_materializations:
         RefCell<FxHashMap<MaterializationDependency<'db>, DependentMaterialization<'db>>>,
@@ -593,17 +605,12 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             recursion_context: None,
             materialize_typevar_bounds_and_defaults: true,
             default: OnceCell::default(),
+            cache_mapping: None,
+            guarded: Cell::new(false),
+            finished_subtree: Cell::new(false),
             specialized_self: Cell::default(),
-            flipped_argument_transformer: OnceCell::default(),
-            top_materialization: OnceCell::default(),
-            bottom_materialization: OnceCell::default(),
-            top_specialization_materialization: OnceCell::default(),
-            bottom_specialization_materialization: OnceCell::default(),
-            promotion: OnceCell::default(),
-            skip_promotion: OnceCell::default(),
             materialization_equivalence: OnceCell::default(),
-            materialization_dependencies: RefCell::default(),
-            dependent_materializations: RefCell::default(),
+            other_caches: OnceCell::new(),
         }
     }
 
@@ -624,6 +631,36 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
             .get_or_init(|| Rc::new(CycleDetector::new(true)))
     }
 
+    /// Select the cache for this mapping, keeping opposite directions separate.
+    fn transformer(
+        &self,
+        type_mapping: &TypeMapping<'_, 'db>,
+    ) -> &TypeTransformer<'db, ApplyTypeMappingTag> {
+        let other = || self.other_caches.get_or_init(Box::default);
+        let type_transformer = match type_mapping {
+            TypeMapping::ApplySpecialization(ApplySpecialization::ArgumentHint {
+                flipped: true,
+                ..
+            }) => &other().flipped_argument_transformer,
+            TypeMapping::Materialize(MaterializationKind::Top) => &other().top_materialization,
+            TypeMapping::Materialize(MaterializationKind::Bottom) => {
+                &other().bottom_materialization
+            }
+            TypeMapping::ApplySpecializationWithMaterialization {
+                materialization_kind: MaterializationKind::Top,
+                ..
+            } => &other().top_specialization_materialization,
+            TypeMapping::ApplySpecializationWithMaterialization {
+                materialization_kind: MaterializationKind::Bottom,
+                ..
+            } => &other().bottom_specialization_materialization,
+            TypeMapping::Promote(PromotionMode::On, _) => &other().promotion,
+            TypeMapping::Promote(PromotionMode::Off, _) => &other().skip_promotion,
+            _ => &self.default,
+        };
+        type_transformer.get_or_init(Box::default)
+    }
+
     fn visit(
         &self,
         db: &'db dyn Db,
@@ -631,37 +668,25 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
         type_mapping: &TypeMapping<'_, 'db>,
         func: impl FnOnce() -> Type<'db>,
     ) -> Type<'db> {
-        let type_transformer = match type_mapping {
-            TypeMapping::ApplySpecialization(ApplySpecialization::ArgumentHint {
-                flipped: true,
-                ..
-            }) => &self.flipped_argument_transformer,
-            TypeMapping::Materialize(MaterializationKind::Top) => &self.top_materialization,
-            TypeMapping::Materialize(MaterializationKind::Bottom) => &self.bottom_materialization,
-            TypeMapping::ApplySpecializationWithMaterialization {
-                materialization_kind: MaterializationKind::Top,
-                ..
-            } => &self.top_specialization_materialization,
-            TypeMapping::ApplySpecializationWithMaterialization {
-                materialization_kind: MaterializationKind::Bottom,
-                ..
-            } => &self.bottom_specialization_materialization,
-            TypeMapping::Promote(PromotionMode::On, _) => &self.promotion,
-            TypeMapping::Promote(PromotionMode::Off, _) => &self.skip_promotion,
-            _ => &self.default,
-        };
-        let type_transformer = type_transformer.get_or_init(Box::default);
+        let type_transformer = self.transformer(type_mapping);
         let TypeMapping::Materialize(kind) = type_mapping else {
-            return type_transformer.visit_type(db, ty, func);
+            // A recursive fallback may depend on which alias or callable is
+            // active. Reuse shared subtrees only outside these guards.
+            let was_guarded = self.guarded.replace(true);
+            let result = type_transformer.visit_type(db, ty, func);
+            self.guarded.set(was_guarded);
+            return result;
         };
+        let caches = self.other_caches.get_or_init(Box::default);
         let key = (ty, *kind);
-        if let Some(cached) = self.dependent_materializations.borrow().get(&key) {
-            self.materialization_dependencies
+        if let Some(cached) = caches.dependent_materializations.borrow().get(&key) {
+            caches
+                .materialization_dependencies
                 .borrow_mut()
                 .extend_from_slice(&cached.dependencies);
             return cached.result;
         }
-        let dependencies_start = self.materialization_dependencies.borrow().len();
+        let dependencies_start = caches.materialization_dependencies.borrow().len();
         type_transformer.visit_type_with_cycle_fallback(
             db,
             ty,
@@ -673,7 +698,8 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
                 if matches!(ty, Type::Callable(_) | Type::Union(_)) {
                     None
                 } else {
-                    self.materialization_dependencies
+                    caches
+                        .materialization_dependencies
                         .borrow_mut()
                         .push((active, *kind));
                     Some(ty)
@@ -683,14 +709,14 @@ impl<'env, 'db> ApplyTypeMappingVisitor<'env, 'db> {
                 // A fallback leaves a recursive reference unchanged. Intermediate results
                 // depend on that active guard, even across a variance change. Once the
                 // guard itself finishes, its result can be reused outside that cycle.
-                let mut dependencies = self.materialization_dependencies.borrow_mut();
+                let mut dependencies = caches.materialization_dependencies.borrow_mut();
                 let mut seen = FxHashSet::default();
                 dependencies
                     .extract_if(dependencies_start.., |dependency| {
                         !seen.insert(*dependency) || *dependency == key
                     })
                     .for_each(drop);
-                let mut dependent_materializations = self.dependent_materializations.borrow_mut();
+                let mut dependent_materializations = caches.dependent_materializations.borrow_mut();
                 // Only scan when this guard was used as a dependency. Most children of a
                 // recursive alias depend only on the alias, so scanning each is quadratic.
                 if seen.contains(&key) {
@@ -10192,7 +10218,17 @@ impl<'db> Type<'db> {
         type_mapping: &TypeMapping<'a, 'db>,
         tcx: TypeContext<'db>,
     ) -> Type<'db> {
-        self.apply_type_mapping_impl(db, type_mapping, tcx, &ApplyTypeMappingVisitor::new(env))
+        let mut visitor = ApplyTypeMappingVisitor::new(env);
+        if matches!(
+            type_mapping,
+            TypeMapping::ApplySpecialization(
+                ApplySpecialization::Specialization { .. }
+                    | ApplySpecialization::Single(.., generics::AliasPolicy::Preserve)
+            ) | TypeMapping::Promote(..)
+        ) {
+            visitor.cache_mapping = Some(type_mapping);
+        }
+        self.apply_type_mapping_impl(db, type_mapping, tcx, &visitor)
     }
 
     fn apply_type_mapping_impl<'a>(
@@ -10282,8 +10318,11 @@ impl<'db> Type<'db> {
         if let TypeMapping::ApplySpecialization(specialization)
         | TypeMapping::ApplySpecializationWithMaterialization { specialization, .. } =
             type_mapping
+            && let Some(signatures) = self.signatures_for_specialization(db, specialization)
         {
-            let Some(choices) = self.paramspec_choices(db, visitor.env, specialization) else {
+            let Some(choices) =
+                Self::paramspec_choices(db, visitor.env, specialization, signatures)
+            else {
                 return Type::Callable(CallableType::unknown(db));
             };
 
@@ -10323,26 +10362,44 @@ impl<'db> Type<'db> {
         if matches!(self, Type::Callable(_) | Type::FunctionLiteral(_))
             || (self.is_union() && matches!(type_mapping, TypeMapping::Materialize(_)))
         {
-            visitor.visit(db, self, type_mapping, map)
-        } else {
-            map()
+            return visitor.visit(db, self, type_mapping, map);
         }
+
+        if let Some(mapping) = visitor.cache_mapping
+            && !visitor.guarded.get()
+            && matches!(
+                self,
+                Type::Union(_) | Type::NominalInstance(_) | Type::GenericAlias(_)
+            )
+            && tcx.expected_type().is_none()
+        {
+            // A single chain has no shared subtrees. If we start another visit
+            // after finishing a subtree, we know the traversal has branched.
+            if !visitor.finished_subtree.get() {
+                let result = map();
+                visitor.finished_subtree.set(true);
+                return result;
+            }
+
+            // Promotion can reverse in a nested argument. Each direction has
+            // its own transformer, so both can safely reuse their results.
+            let same_mapping = match (mapping, type_mapping) {
+                (TypeMapping::Promote(_, left), TypeMapping::Promote(_, right)) => left == right,
+                _ => mapping == type_mapping,
+            };
+            if same_mapping {
+                return visitor.transformer(type_mapping).memoize(self, map);
+            }
+        }
+        map()
     }
 
-    /// Collect one set of alternatives per distinct intersection-valued parameter list.
-    /// An empty collection means ordinary substitution is enough. Return `None` if the
-    /// Cartesian product would exceed the expansion limit.
-    ///
-    /// Finish collecting before descending into nested callables, so that each level
-    /// can release the temporary iterators and set of parameter identities.
-    fn paramspec_choices(
+    /// Return the signatures that can introduce intersection-valued `ParamSpec`s.
+    fn signatures_for_specialization(
         self,
         db: &'db dyn Db,
-        env: &ProgramEnvironment<'db>,
         specialization: &ApplySpecialization<'_, 'db>,
-    ) -> Option<ParamSpecChoices<'db>> {
-        const MAX_PARAMSPEC_EXPANSION: usize = 64;
-
+    ) -> Option<&'db CallableSignature<'db>> {
         let function_signatures = |function: FunctionType<'db>| {
             if specialization.preserves_lazy_signatures() {
                 function.updated_signature(db)
@@ -10351,7 +10408,7 @@ impl<'db> Type<'db> {
             }
         };
 
-        let signatures = match self {
+        match self {
             Type::FunctionLiteral(function) => function_signatures(function),
             Type::BoundMethod(method)
             | Type::KnownBoundMethod(KnownBoundMethodType::MethodTypeDunderGet(method)) => {
@@ -10364,13 +10421,28 @@ impl<'db> Type<'db> {
                 }
             }
             Type::Callable(callable) => Some(callable.signatures(db)),
-            _ => return Some(Vec::new()),
-        };
+            _ => None,
+        }
+    }
+
+    /// Collect one set of alternatives per distinct intersection-valued parameter list.
+    /// An empty collection means ordinary substitution is enough. Return `None` if the
+    /// Cartesian product would exceed the expansion limit.
+    ///
+    /// Finish collecting before descending into nested callables, so that each level
+    /// can release the temporary iterators and set of parameter identities.
+    #[inline(never)] // Keep temporary collections off the recursive type mapping stack.
+    fn paramspec_choices(
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        specialization: &ApplySpecialization<'_, 'db>,
+        signatures: &CallableSignature<'db>,
+    ) -> Option<ParamSpecChoices<'db>> {
+        const MAX_PARAMSPEC_EXPANSION: usize = 64;
 
         let mut seen = FxHashSet::default();
         let intersection_paramspecs = signatures
-            .into_iter()
-            .flat_map(|signatures| signatures.iter())
+            .iter()
             .filter_map(|signature| {
                 let (_, typevar) = signature.parameters().as_paramspec_with_prefix()?;
                 let value = specialization.get(db, typevar)?.as_paramspec_value(db)?;
