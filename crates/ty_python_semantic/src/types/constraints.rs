@@ -2273,7 +2273,7 @@ enum SourceOrder {
 ///
 /// The same type can be both evidence and a validity restriction. Keep each clause's
 /// provenance and deduplicate types only after selecting the clauses for a union.
-#[derive(Default)]
+#[derive(Default, Eq, PartialEq)]
 struct LowerBound<'db> {
     clauses: SmallVec<[(ConstraintProvenance, Type<'db>); 1]>,
 }
@@ -3740,6 +3740,13 @@ struct CandidateTypeVarSolver<'db> {
     has_declared_lower_evidence: bool,
 }
 
+/// Failure attribution can solve the same path with and without its declared
+/// upper bound. The evidence union depends only on the ordered lower clauses.
+struct RejectedLower<'db> {
+    lower: LowerBound<'db>,
+    evidence: Type<'db>,
+}
+
 impl<'db> CandidateTypeVarSolver<'db> {
     fn add_constraint(
         &mut self,
@@ -3807,6 +3814,30 @@ impl<'db> CandidateTypeVarSolver<'db> {
         inferable: TypeVarSet<'db>,
         construction: &ConstructionBudget,
     ) -> Result<Option<CandidateTypeVarSolution<'db>>, ProjectionError> {
+        self.finish_with_cache(
+            db,
+            env,
+            storage,
+            bound_typevar,
+            inferable,
+            construction,
+            &mut None,
+        )
+    }
+
+    /// Reuse the last rejected evidence union when explaining a failure. Each
+    /// attempt still checks its own upper bounds and construction budget.
+    #[expect(clippy::too_many_arguments)]
+    fn finish_with_cache(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        storage: &mut ConstraintSetStorage<'db>,
+        bound_typevar: BoundTypeVarInstance<'db>,
+        inferable: TypeVarSet<'db>,
+        construction: &ConstructionBudget,
+        rejected: &mut Option<RejectedLower<'db>>,
+    ) -> Result<Option<CandidateTypeVarSolution<'db>>, ProjectionError> {
         let Self {
             lower,
             mut upper,
@@ -3839,7 +3870,10 @@ impl<'db> CandidateTypeVarSolver<'db> {
                     })
             });
 
-        let evidence_lower = lower.evidence(db, env, EvidenceSource::All);
+        let evidence_lower = match rejected.as_ref() {
+            Some(previous) if previous.lower == lower => Some(previous.evidence),
+            _ => lower.evidence(db, env, EvidenceSource::All),
+        };
         let (inferred_lower, declared_lower) = if has_declared_lower_evidence {
             (
                 lower.evidence(db, env, EvidenceSource::Inferred),
@@ -3865,20 +3899,28 @@ impl<'db> CandidateTypeVarSolver<'db> {
             has_only_non_concrete_evidence,
             selected_declared_constraint: None,
         };
-        let lower = range.effective_lower(db, env, EvidenceSource::All);
+        let effective_lower = range.effective_lower(db, env, EvidenceSource::All);
         // With no lower bound there is no lower endpoint to compare. In particular, the
         // ordinary `Never` used to represent missing evidence is outside the ParamSpec domain.
-        Ok((lower.is_never()
+        if effective_lower.is_never()
             || range.upper.permits_lower_bound(
                 db,
                 env,
                 storage,
                 inferable,
                 EvidenceSource::All,
-                lower,
+                effective_lower,
                 construction,
-            )?)
-        .then_some(range))
+            )?
+        {
+            return Ok(Some(range));
+        }
+        if lower.clauses.len() > 1
+            && let Some(evidence) = evidence_lower
+        {
+            *rejected = Some(RejectedLower { lower, evidence });
+        }
+        Ok(None)
     }
 }
 
